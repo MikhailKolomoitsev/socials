@@ -90,10 +90,11 @@ import db
 from config import (
     TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, TMP_DIR,
     TIKTOK_PUBLISH_TIMES, TIKTOK_DAILY_LIMIT, INSTAGRAM_PUBLISH_HOUR,
-    YOUTUBE_CLIENT_ID, YOUTUBE_PUBLISH_INTERVAL_MINUTES, CLEANUP_MIN_AGE_DAYS, HOOK_ANIMATION_ENABLED, BROLL_ENABLED,
+    YOUTUBE_CLIENT_ID, YOUTUBE_PUBLISH_INTERVAL_MINUTES, CLEANUP_MIN_AGE_DAYS, HOOK_ANIMATION_ENABLED, BROLL_ENABLED, MOTION_FX_ENABLED,
 )
 from pipeline.color_grade import pick_color_grade
-from pipeline.ffmpeg_processor import to_standard_mp4, remove_silence, normalize_vertical, burn_subtitles, extract_frame, has_audio_stream, get_duration, split_video
+from pipeline.motion_fx import build_motion_fx
+from pipeline.ffmpeg_processor import to_standard_mp4, remove_silence, normalize_vertical, burn_subtitles, extract_frame, has_audio_stream, get_duration, split_video, _probe_resolution
 from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass
 from pipeline.cover_generator import generate_cover_ai as generate_cover, regenerate_cover_ai, add_part_label
 from pipeline.caption_generator import generate_caption
@@ -1988,6 +1989,12 @@ async def _process_video_file(
                 hook_overlay, broll = await _build_overlays(transcript, word_tuples, segments, video_duration)
             grade_name, color_vf = pick_color_grade()
             logger.info(f"Колорит відео: {grade_name}")
+            if MOTION_FX_ENABLED:
+                _dur = await asyncio.to_thread(get_duration, vertical_path)
+                _size = await asyncio.to_thread(_probe_resolution, vertical_path)
+                motion_vf = await asyncio.to_thread(build_motion_fx, word_tuples, _dur, _size, hook_overlay, broll)
+                if motion_vf:
+                    color_vf = f"{color_vf},{motion_vf}" if color_vf else motion_vf
             for platform in ("tiktok", "instagram"):
                 await msg.edit_text(f"🎬 Накладаю субтитри ({platform})...")
                 ass_content = build_ass_for_style(word_tuples, segments, platform)
@@ -2396,6 +2403,12 @@ async def _process_drive_file(
                 hook_overlay, broll = await _build_overlays(transcript, word_tuples, segments, video_duration)
             grade_name, color_vf = pick_color_grade()
             logger.info(f"Колорит відео: {grade_name}")
+            if MOTION_FX_ENABLED:
+                _dur = await asyncio.to_thread(get_duration, vertical_path)
+                _size = await asyncio.to_thread(_probe_resolution, vertical_path)
+                motion_vf = await asyncio.to_thread(build_motion_fx, word_tuples, _dur, _size, hook_overlay, broll)
+                if motion_vf:
+                    color_vf = f"{color_vf},{motion_vf}" if color_vf else motion_vf
             for platform in ("tiktok", "instagram"):
                 await msg.edit_text(f"🎬 «{filename}» — накладаю субтитри ({platform})...")
                 ass_content = build_ass_for_style(word_tuples, segments, platform)

@@ -2102,14 +2102,17 @@ async def _process_video_file(
                 if transcript and transcript.strip()
                 else "📝 Мовлення не розпізнано (без субтитрів)\n\n"
             )
-            final_buttons = [[InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")]]
+            final_buttons = [
+                [InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")],
+                [InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{video_id}")],
+            ]
             if youtube_failed:
                 final_buttons.append(
                     [InlineKeyboardButton("📺 Опублікувати знову в YouTube", callback_data=f"publish_yt:{video_id}")]
                 )
             final_text = (
                 f"✅ Відео готове{part_label}!\n\n{transcript_line}{youtube_line}"
-                "Тисни кнопку, коли захочеш відправити в TikTok:"
+                "Тисни кнопку, коли захочеш відправити в TikTok або в рілс:"
             )
             if i == 0:
                 await msg.edit_text(final_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_buttons))
@@ -2492,14 +2495,17 @@ async def _process_drive_file(
             # TikTok НЕ відправляється автоматично — див. коментар у
             # _process_video_file вище.
             transcript_line = f"📝 <i>{html.escape(transcript[:100])}...</i>\n\n" if transcript and transcript.strip() else ""
-            final_buttons = [[InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")]]
+            final_buttons = [
+                [InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")],
+                [InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{video_id}")],
+            ]
             if youtube_failed:
                 final_buttons.append(
                     [InlineKeyboardButton("📺 Опублікувати знову в YouTube", callback_data=f"publish_yt:{video_id}")]
                 )
             final_text = (
                 f"✅ «{html.escape(filename)}»{part_label} готове!\n\n{transcript_line}{youtube_line}"
-                "Тисни кнопку, коли захочеш відправити в TikTok:"
+                "Тисни кнопку, коли захочеш відправити в TikTok або в рілс:"
             )
             if i == 0:
                 await msg.edit_text(final_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_buttons))

@@ -78,13 +78,13 @@ def transcribe_words(video_path: str) -> tuple[list, list, str]:
         raise ValueError("Не задано OPENAI_API_KEY або ASSEMBLYAI_API_KEY у .env")
 
 
-def build_ass_for_style(word_tuples: list, segments: list, style_name: str) -> str:
+def build_ass_for_style(word_tuples: list, segments: list, style_name: str, theme: str = None) -> str:
     """Рендерить ASS-субтитри з уже готової транскрипції у стилі style_name
     (див. SUBTITLE_STYLES). Не звертається до жодного зовнішнього API."""
     style = SUBTITLE_STYLES[style_name]
     words = [w for w in word_tuples if w[0]]
     if words:
-        return _word_tuples_to_ass(words, style)
+        return _word_tuples_to_ass(words, style, theme)
     return _segments_to_ass(segments, style)
 
 
@@ -210,20 +210,24 @@ def _seconds_to_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _word_tuples_to_ass(words: list, style: dict) -> str:
+def _word_tuples_to_ass(words: list, style: dict, theme: str = None) -> str:
     """
     Групує слова в чанки ЗМІННОГО розміру (1-3 слова) — динамічний ритм.
     ASS (замість SRT) дає повний контроль над шрифтом, розміром і позицією —
     subtitles filter в ffmpeg застосовує force_style непередбачувано для SRT.
+    theme — візуальна тема субтитрів (SUB_THEMES); None/"classic" — як раніше.
     """
     if not words:
         return ""
+    theme = theme if theme in SUB_THEMES else "classic"
+    style = {**style, **SUB_THEMES[theme]["style"]}
     chunks_raw = _dynamic_chunks(words)
     cycle = _ColorCycle(style["base_palette"])
-    chunks = [
-        (_render_chunk_text([w[0] for w in ch], style, cycle.next(len(ch))), ch[0][1], ch[-1][2])
-        for ch in chunks_raw
-    ]
+    accent = random.choice(_ACCENTS)
+    chunks = []
+    for idx, ch in enumerate(chunks_raw):
+        color = cycle.next(len(ch))
+        chunks += _render_themed_chunk(theme, ch, style, color, accent, idx)
     return _chunks_to_ass(chunks, style)
 
 
@@ -335,6 +339,117 @@ class _ColorCycle:
         return color
 
 
+# ── Теми субтитрів ───────────────────────────────────────────────────────────
+#
+# Тема обирається випадково на кожне відео (pick_sub_themes) — щоб стрічка не
+# виглядала одноманітно. Кожна тема: шрифт + кольори + анімація ASS-тегами
+# (\\t — плавна зміна, \\kf — слова "заливаються" у такт мовленню, \\move —
+# плавання, \\blur/\\bord — неонове світіння). Шрифти лежать в assets/fonts.
+SUB_THEMES = {
+    "classic": {"weight": 20, "style": {}},
+    "pop":     {"weight": 18, "style": {}},                       # слова "вискакують"
+    "karaoke": {"weight": 18, "style": {}},                       # слова підсвічуються за мовленням
+    "marker":  {"weight": 14, "style": {"font_name": "Russo One", "bold": 0, "font_size": 60}},
+    "float":   {"weight": 8,  "style": {"font_name": "Pacifico", "bold": 0, "font_size": 60,
+                                         "outline": 3, "shadow": 1}},
+    "mono":    {"weight": 12, "style": {"font_name": "Rubik Mono One", "bold": 0, "font_size": 40,
+                                         "outline": 4, "shadow": 3}},
+    "neon":    {"weight": 10, "style": {"font_name": "Russo One", "bold": 0, "font_size": 62,
+                                         "outline": 2, "shadow": 0}},
+}
+
+# Акцентні кольори (ASS BGR): жовтий, рожевий, м'ятний, помаранчевий, блакитний
+_ACCENTS = ["&H00E5FF&", "&HB469FF&", "&H9CF58A&", "&H2E9BFF&", "&HFFD24A&"]
+
+
+def pick_sub_themes(platforms=("tiktok", "instagram")) -> dict:
+    """Різні теми для платформ одного відео (антидублікат + різноманіття)."""
+    names = list(SUB_THEMES)
+    weights = [SUB_THEMES[n]["weight"] for n in names]
+    chosen = {}
+    for p in platforms:
+        pool = [(n, w) for n, w in zip(names, weights) if n not in chosen.values()] or list(zip(names, weights))
+        chosen[p] = random.choices([n for n, _ in pool], weights=[w for _, w in pool])[0]
+    return chosen
+
+
+def _render_themed_chunk(theme: str, words: list, style: dict, color: str, accent: str, idx: int) -> list:
+    """Один чанк [(word,start,end)…] → список ASS-подій (text, start, end[, layer])."""
+    texts = [w[0] for w in words]
+    start, end = words[0][1], words[-1][2]
+    dur_cs = max(1, int((end - start) * 100))
+    dur_ms = dur_cs * 10
+
+    if theme == "pop":
+        text = _render_chunk_text(texts, style, color)
+        pre = "{\\fad(50,0)\\fscx72\\fscy72\\t(0,110,\\fscx106\\fscy106)\\t(110,210,\\fscx100\\fscy100)}"
+        return [(pre + text, start, end)]
+
+    if theme == "karaoke":
+        # слова заливаються кольором акценту у такт мовленню (\kf)
+        parts = []
+        for i, (w, s, e) in enumerate(words):
+            nxt = words[i + 1][1] if i + 1 < len(words) else e
+            k = max(1, int((nxt - s) * 100))
+            parts.append(f"{{\\kf{k}}}{w}")
+        pre = f"{{\\1c{accent}\\2c&HFFFFFF&\\fad(40,0)}}"
+        return [(pre + " ".join(parts), start, end)]
+
+    if theme == "marker":
+        highlight = _pick_highlight_word(texts)
+        parts, used = [], False
+        for w in texts:
+            if highlight is not None and not used and w == highlight:
+                parts.append(f"{{\\1c&H101010&\\3c{accent}\\bord12\\shad0}}{w}"
+                             f"{{\\1c&HFFFFFF&\\3c&H000000&\\bord{style['outline']}\\shad{style['shadow']}}}")
+                used = True
+            else:
+                parts.append(w)
+        pre = "{\\fad(40,0)\\1c&HFFFFFF&}"
+        return [(pre + " ".join(parts), start, end)]
+
+    if theme == "float":
+        # плавне "плавання" вгору/вниз упродовж чанка
+        y0 = 1920 - style["margin_v"]
+        d = 16 if idx % 2 == 0 else -16
+        pre = (f"{{\\an2\\move(540,{y0 + d},540,{y0 - d},0,{dur_ms})\\fad(140,120)\\blur0.6}}")
+        st = {**style, "key_color": accent, "key_scale": 108}
+        return [(pre + _render_chunk_text(texts, st, color), start, end)]
+
+    if theme == "mono":
+        up = [w.upper() for w in texts]
+        highlight = _pick_highlight_word(up)
+        parts, used = [], False
+        for w in up:
+            if highlight is not None and not used and w == highlight:
+                parts.append(f"{{\\1c{accent}\\u1}}{w}{{\\1c{color}\\u0}}")
+                used = True
+            else:
+                parts.append(w)
+        pre = (f"{{\\1c{color}\\fad(40,0)\\fscx85\\fscy85\\t(0,120,\\fscx100\\fscy100)}}")
+        return [(pre + " ".join(parts), start, end)]
+
+    if theme == "neon":
+        up = [w.upper() for w in texts]
+        highlight = _pick_highlight_word(up)
+        parts, used = [], False
+        for w in up:
+            if highlight is not None and not used and w == highlight:
+                parts.append(f"{{\\u1\\1c{accent}}}{w}{{\\u0\\1c&HFFFFFF&}}")
+                used = True
+            else:
+                parts.append(w)
+        body = " ".join(parts)
+        plain = " ".join(up)
+        pulse = "\\fscx92\\fscy92\\t(0,140,\\fscx104\\fscy104)\\t(140,260,\\fscx100\\fscy100)"
+        glow = f"{{\\fad(50,0){pulse}\\bord7\\blur8\\3c{accent}\\1c{accent}}}"
+        crisp = f"{{\\fad(50,0){pulse}\\bord2\\blur0\\3c&H2A1405&\\1c&HFFFFFF&}}"
+        return [(glow + plain, start, end, 0), (crisp + body, start, end, 1)]
+
+    # classic
+    return [(_render_chunk_text(texts, style, color), start, end)]
+
+
 def _chunks_to_ass(chunks: list, style: dict) -> str:
     """
     chunks: список (text, start_sec, end_sec)
@@ -355,17 +470,19 @@ def _chunks_to_ass(chunks: list, style: dict) -> str:
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{style['font_name']},{style['font_size']},"
         f"&H00FFFFFF,&H00000000,&H80000000,"  # білий текст, чорна обводка, напівпрозорий shadow
-        f"-1,0,0,0,100,100,0,0,1,{style['outline']},{style['shadow']},"
+        f"{style.get('bold', -1)},0,0,0,100,100,0,0,1,{style['outline']},{style['shadow']},"
         f"2,20,20,{style['margin_v']},1\n"       # Alignment=2 (знизу по центру)
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     events = []
-    for text, start, end in chunks:
+    for ch in chunks:
+        text, start, end = ch[0], ch[1], ch[2]
+        layer = ch[3] if len(ch) > 3 else 0
         s = _seconds_to_ass_time(start)
         e = _seconds_to_ass_time(end)
-        events.append(f"Dialogue: 0,{s},{e},Default,,0,0,0,,{text}")
+        events.append(f"Dialogue: {layer},{s},{e},Default,,0,0,0,,{text}")
     return header + "\n".join(events) + "\n"
 
 

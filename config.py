@@ -113,3 +113,7 @@ COLOR_GRADE_ENABLED = os.getenv("COLOR_GRADE_ENABLED", "1") != "0"
 # Динамічні ефекти на кадр (punch-in, шейк, спалах, глітч, whip) у ключових
 # моментах (pipeline/motion_fx.py). MOTION_FX_ENABLED=0 вимикає без редеплою.
 MOTION_FX_ENABLED = os.getenv("MOTION_FX_ENABLED", "1") != "0"
+
+# Різні теми субтитрів (шрифти/анімація: pop, karaoke, marker, float, mono, neon)
+# замість одного стилю (pipeline/transcriber.py). SUB_THEMES_ENABLED=0 → лише класичний.
+SUB_THEMES_ENABLED = os.getenv("SUB_THEMES_ENABLED", "1") != "0"

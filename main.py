@@ -112,6 +112,9 @@ from pipeline.drive_watcher import list_all_videos, download_file as drive_downl
 from config import GOOGLE_DRIVE_FOLDER_ID
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [BOT] %(message)s")
+# httpx на INFO друкує кожен запит разом з токеном бота в URL — лише попередження
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 

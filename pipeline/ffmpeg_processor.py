@@ -371,7 +371,7 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
         cmd += [
             "-filter_complex", ";".join(parts),
             "-map", "[outv]", "-map", "0:a?",
-            "-c:v", "libx264", "-crf", "18", "-c:a", "copy",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "copy",
             "-movflags", "+faststart",
             output_path,
         ]
@@ -392,7 +392,8 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
             vf=f"subtitles={escaped_srt}:fontsdir={escaped_fonts_dir}",
             vcodec="libx264",
             acodec="copy",
-            crf=18,
+            preset="veryfast",
+            crf=20,
             movflags="+faststart",
         )
         .overwrite_output()

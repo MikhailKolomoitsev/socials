@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import random
+import re
 import uuid
 
 import requests as http_requests
@@ -184,6 +185,8 @@ def generate_cover_ai(transcript: str, frame_path: str) -> str:
 
     has_frame = bool(frame_path and os.path.exists(frame_path))
     source = _pick_source(has_frame)
+    if _is_sport(transcript) and random.random() < SPORT_PHOTO_CHANCE:
+        source = "sport"
     try:
         plan = _plan_cover_text(transcript)
         logger.info(f"Cover [{source}]: {plan}")
@@ -196,6 +199,8 @@ def generate_cover_ai(transcript: str, frame_path: str) -> str:
                 source = "photo"
         if source == "frame":
             bg = _fit_cover(Image.open(frame_path).convert("RGB"), COVER_WIDTH, COVER_HEIGHT)
+        if source == "sport":
+            bg = _sport_photo_background()
         if source == "photo":
             bg = _random_photo_background()
         elif source == "flux":
@@ -507,6 +512,26 @@ def _fit_with_blur(img: Image.Image, y: int) -> Image.Image:
     fg = img.resize((W, int(img.height * W / img.width)), Image.LANCZOS)
     bg.paste(fg, (0, y))
     return bg
+
+
+# Спортивне фото — НЕ в загальній ротації: лише для відео про спорт і лише
+# приблизно раз на 10 таких обкладинок.
+SPORT_PHOTO = ("sport_training.jpg", 0.52, 0.50)
+SPORT_PHOTO_CHANCE = 0.1
+_SPORT_RE = re.compile(
+    r"\b(спорт|тренуван|тренуєт|тренуюс|тренер|спаринг|боксу|боксом|боксер|муай|фітнес|"
+    r"м['’ʼ]яз|пробіжк|єдиноборств|боротьб[аиіу] на |качалк|спортзал)", re.IGNORECASE)
+
+
+def _is_sport(transcript: str) -> bool:
+    """Щонайменше дві спортивні згадки — випадкове слово не рахується."""
+    return len(_SPORT_RE.findall(transcript or "")) >= 2
+
+
+def _sport_photo_background() -> Image.Image:
+    name, fx, fy = SPORT_PHOTO
+    logger.info(f"Фон обкладинки: спортивне фото {name}")
+    return _crop_to_916(Image.open(os.path.join(PHOTOS_DIR, name)).convert("RGB"), fx, fy)
 
 
 def _random_photo_background() -> Image.Image:

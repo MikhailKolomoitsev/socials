@@ -131,6 +131,17 @@ def init_db():
                 first_seen_at TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS montage_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                folder_id TEXT,
+                folder_url TEXT,
+                instruction TEXT,
+                plan_json TEXT,
+                status TEXT NOT NULL DEFAULT 'waiting',  -- waiting|rendering|done|editing|closed
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS cover_style_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 generation_count INTEGER NOT NULL DEFAULT 0
@@ -961,3 +972,43 @@ def next_cover_generation_count() -> int:
         )
         row = conn.execute("SELECT generation_count FROM cover_style_state WHERE id=1").fetchone()
     return row["generation_count"]
+
+
+# ── Режим «Монтаж» (кілька кліпів з папки Drive + голосова інструкція) ─────────
+
+def create_montage_session(chat_id: int, folder_id: str, folder_url: str) -> int:
+    with get_conn() as conn:
+        conn.execute("UPDATE montage_sessions SET status='closed' WHERE chat_id=? AND status!='closed'", (chat_id,))
+        cur = conn.execute(
+            "INSERT INTO montage_sessions (chat_id, folder_id, folder_url) VALUES (?,?,?)",
+            (chat_id, folder_id, folder_url),
+        )
+        return cur.lastrowid
+
+
+def get_montage_session(session_id: int) -> Optional[dict]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM montage_sessions WHERE id=?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_active_montage_session(chat_id: int) -> Optional[dict]:
+    """Остання не закрита сесія монтажу цього чату."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM montage_sessions WHERE chat_id=? AND status!='closed' ORDER BY id DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def update_montage_session(session_id: int, **fields) -> None:
+    allowed = {"instruction", "plan_json", "status"}
+    cols = [k for k in fields if k in allowed]
+    if not cols:
+        return
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE montage_sessions SET {', '.join(c + '=?' for c in cols)} WHERE id=?",
+            [fields[c] for c in cols] + [session_id],
+        )

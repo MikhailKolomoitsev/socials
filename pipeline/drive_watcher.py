@@ -28,8 +28,10 @@ logger = logging.getLogger(__name__)
 _currently_processing: set = set()
 
 
-def _build_service():
-    """Створює Drive API client через service account credentials."""
+def _build_service(write: bool = False):
+    """Створює Drive API client через service account credentials.
+    write=True — повний доступ (створення папок для режиму «Монтаж»); вимагає,
+    щоб батьківська папка була розшарена на service account з роллю «Редактор»."""
     if not GOOGLE_SA_JSON:
         raise RuntimeError("GOOGLE_SA_JSON не задано — додай у Railway Variables")
 
@@ -39,7 +41,7 @@ def _build_service():
     info = json.loads(GOOGLE_SA_JSON)
     creds = service_account.Credentials.from_service_account_info(
         info,
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+        scopes=["https://www.googleapis.com/auth/drive" if write else "https://www.googleapis.com/auth/drive.readonly"],
     )
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
@@ -70,6 +72,36 @@ def list_all_videos(folder_id: str = None) -> list[dict]:
     ).execute()
 
     return results.get("files", [])
+
+
+def create_folder(name: str, parent_id: str = None) -> tuple:
+    """Створює папку в Drive (за замовчуванням усередині GOOGLE_DRIVE_FOLDER_ID).
+    Повертає (folder_id, посилання). Папка успадковує доступ батьківської."""
+    parent = parent_id or GOOGLE_DRIVE_FOLDER_ID
+    if not parent:
+        raise RuntimeError("GOOGLE_DRIVE_FOLDER_ID не задано")
+    service = _build_service(write=True)
+    f = service.files().create(
+        body={"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent]},
+        fields="id,webViewLink",
+        supportsAllDrives=True,
+    ).execute()
+    return f["id"], f.get("webViewLink") or f"https://drive.google.com/drive/folders/{f['id']}"
+
+
+def list_folder_videos(folder_id: str) -> list[dict]:
+    """Відео в папці в порядку завантаження (старі спочатку) — з нього береться
+    нумерація кліпів у плані монтажу."""
+    service = _build_service()
+    res = service.files().list(
+        q=f"'{folder_id}' in parents and mimeType contains 'video/' and trashed = false",
+        fields="files(id,name,size,createdTime,mimeType)",
+        orderBy="createdTime asc, name",
+        pageSize=100,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    return res.get("files", [])
 
 
 def download_file(file_id: str, filename: str = None) -> str:

@@ -69,6 +69,7 @@ import html
 import logging
 import math
 import os
+import subprocess
 import threading
 import uuid
 from datetime import datetime, timedelta, time as dt_time
@@ -88,7 +89,7 @@ from telegram.ext import (
 
 import db
 from config import (
-    TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, TMP_DIR,
+    TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, TMP_DIR, OPENAI_API_KEY,
     TIKTOK_PUBLISH_TIMES, TIKTOK_DAILY_LIMIT, INSTAGRAM_PUBLISH_HOUR,
     YOUTUBE_CLIENT_ID, YOUTUBE_PUBLISH_INTERVAL_MINUTES, CLEANUP_MIN_AGE_DAYS, HOOK_ANIMATION_ENABLED, BROLL_ENABLED, MOTION_FX_ENABLED, SUB_THEMES_ENABLED,
 )
@@ -139,6 +140,7 @@ BTN_YOUTUBE_PENDING = "📺 Неопубліковані Shorts"
 BTN_YOUTUBE_FAILED = "📺⚠️ Помилки YouTube"
 BTN_STATS = "📊 Статистика"
 BTN_FAILED = "⚠️ Невдалі відео"
+BTN_MONTAGE = "🎞 Монтаж"
 
 
 # Розмір сторінки для пагінованих списків (📋/✅/📸/📊/⚠️) — кнопка
@@ -165,6 +167,7 @@ def _main_menu_keyboard() -> ReplyKeyboardMarkup:
             [BTN_IG_PENDING, BTN_IG_SENT],
             [BTN_YOUTUBE_PENDING, BTN_YOUTUBE_FAILED],
             [BTN_STATS, BTN_FAILED],
+            [BTN_MONTAGE],
         ],
         resize_keyboard=True,
     )
@@ -1585,6 +1588,207 @@ async def cmd_cancel_carousel(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text(f"❌ Карусель #{carousel_id} скасовано, слайди видалено.")
 
 
+# ── Режим «Монтаж»: папка Drive + кліпи + голосова інструкція ────────────────
+#
+# 🎞 Монтаж → бот створює папку на Drive й дає посилання → ти завантажуєш
+# кліпи й шлеш голосове/текст з інструкцією (або тиснеш «Автомонтаж») → бот
+# збирає ролик (pipeline/montage). Звичайний потік «один файл у папку
+# Publisher → автообробка» цим не зачіпається: підпапки не скануються.
+
+def _montage_buttons(sid: int, with_instruction: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if with_instruction:
+        rows.append([InlineKeyboardButton("✅ Монтуй за цією інструкцією", callback_data=f"montage_go:{sid}:inst")])
+    rows.append([InlineKeyboardButton("🪄 Автомонтаж (без інструкції)", callback_data=f"montage_go:{sid}:auto")])
+    rows.append([InlineKeyboardButton("✖️ Скасувати", callback_data=f"montage_close:{sid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_montage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed(update):
+        return
+    from pipeline.drive_watcher import create_folder
+    msg = await update.message.reply_text("📁 Створюю папку на Google Диску...")
+    name = "Монтаж " + datetime.now(_KYIV_TZ).strftime("%d.%m %H:%M")
+    try:
+        folder_id, url = await asyncio.to_thread(create_folder, name)
+    except Exception as e:
+        logger.exception("Montage: не вдалось створити папку")
+        await msg.edit_text(
+            f"❌ Не вдалось створити папку: {str(e)[:300]}\n\n"
+            "Перевір, що батьківська папка Drive (GOOGLE_DRIVE_FOLDER_ID) розшарена на email "
+            "service account із роллю «Редактор» (не «Читач»)."
+        )
+        return
+    sid = db.create_montage_session(update.effective_chat.id, folder_id, url)
+    await msg.edit_text(
+        f"🎞 Монтаж #{sid}\n\n"
+        f"1) Відкрий папку й завантаж кліпи:\n{url}\n\n"
+        "2) Надішли сюди голосове (або текст): що це за відео, у якому порядку, "
+        "що підкреслити, яка мова, чи лишати звук кліпів.\n\n"
+        "3) Натисни кнопку нижче. Без інструкції — «Автомонтаж».",
+        reply_markup=_montage_buttons(sid, with_instruction=False),
+        disable_web_page_preview=True,
+    )
+
+
+async def _transcribe_voice(path: str) -> str:
+    from openai import OpenAI
+
+    def run():
+        with open(path, "rb") as f:
+            return OpenAI(api_key=OPENAI_API_KEY).audio.transcriptions.create(model="whisper-1", file=f).text
+    return await asyncio.to_thread(run)
+
+
+async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """Зберігає інструкцію: у фазі збору — дописує, у фазі «Правка» — одразу перемонтовує."""
+    sess = db.get_active_montage_session(update.effective_chat.id)
+    if not sess or not text:
+        return
+    if sess["status"] == "editing":
+        db.update_montage_session(sess["id"], status="rendering")
+        await _run_montage(update.effective_chat.id, context, sess, edit=text)
+        return
+    if sess["status"] != "waiting":
+        return
+    full = ((sess["instruction"] or "") + "\n" + text).strip()
+    db.update_montage_session(sess["id"], instruction=full)
+    await update.message.reply_text(
+        f"📝 Інструкція:\n«{full[:900]}»\n\nМожеш дописати ще (голосом чи текстом) або запускати.",
+        reply_markup=_montage_buttons(sess["id"], with_instruction=True),
+    )
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed(update):
+        return
+    sess = db.get_active_montage_session(update.effective_chat.id)
+    if not sess or sess["status"] not in ("waiting", "editing"):
+        return
+    media = update.message.voice or update.message.audio
+    if not media:
+        return
+    note = await update.message.reply_text("🎙 Розпізнаю голосове...")
+    path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_voice.ogg")
+    try:
+        tg_file = await media.get_file()
+        await tg_file.download_to_drive(path)
+        text = (await _transcribe_voice(path)).strip()
+    except Exception as e:
+        logger.exception("Montage: голосове не розпізнано")
+        await note.edit_text(f"❌ Не вдалось розпізнати голосове: {str(e)[:200]}")
+        return
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    await note.delete()
+    if not text:
+        await update.message.reply_text("🤷 Нічого не розібрав у голосовому — спробуй ще раз.")
+        return
+    await _montage_take_instruction(update, context, text)
+
+
+async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != TELEGRAM_ALLOWED_USER_ID:
+        await q.answer()
+        return
+    parts = q.data.split(":")
+    action, sid = parts[0], int(parts[1])
+    sess = db.get_montage_session(sid)
+    if not sess:
+        await q.answer("Сесію не знайдено")
+        return
+    chat_id = q.message.chat_id
+    if action == "montage_close":
+        db.update_montage_session(sid, status="closed")
+        await q.answer("Закрито")
+        await q.edit_message_reply_markup(reply_markup=None)
+        return
+    if action == "montage_edit":
+        db.update_montage_session(sid, status="editing")
+        await q.answer()
+        await q.message.reply_text("✏️ Надішли голосове або текст: що змінити (напр. «прибери середню плашку, переходи швидші, додай картку про безпеку»).")
+        return
+    if sess["status"] == "rendering":
+        await q.answer("Монтаж уже триває…")
+        return
+    await q.answer("Запускаю")
+    await q.edit_message_reply_markup(reply_markup=None)
+    if action == "montage_redo":
+        db.update_montage_session(sid, status="rendering", plan_json=None)
+    else:  # montage_go:<id>:inst|auto
+        if (parts[2] if len(parts) > 2 else "auto") == "auto":
+            db.update_montage_session(sid, instruction="")
+        db.update_montage_session(sid, status="rendering", plan_json=None)
+    await _run_montage(chat_id, context, db.get_montage_session(sid))
+
+
+async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: dict, edit: str = None):
+    import json as _json
+    from pipeline.drive_watcher import list_folder_videos
+    from pipeline.montage import build_montage
+
+    sid = sess["id"]
+    status_msg = await context.bot.send_message(chat_id, "📥 Завантажую кліпи з Drive...")
+    loop = asyncio.get_running_loop()
+
+    def progress(text: str):
+        asyncio.run_coroutine_threadsafe(status_msg.edit_text(text), loop)
+
+    paths, out = [], os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_montage.mp4")
+    try:
+        files = await asyncio.to_thread(list_folder_videos, sess["folder_id"])
+        if not files:
+            db.update_montage_session(sid, status="waiting")
+            await status_msg.edit_text(
+                "📭 У папці ще немає відео. Завантаж кліпи й натисни кнопку знову.",
+                reply_markup=_montage_buttons(sid, with_instruction=bool(sess["instruction"])),
+            )
+            return
+        for n, f in enumerate(files, 1):
+            await status_msg.edit_text(f"📥 Завантажую кліп {n}/{len(files)}...")
+            paths.append(await asyncio.to_thread(drive_download, f["id"], f["name"]))
+
+        prev = _json.loads(sess["plan_json"]) if (edit and sess.get("plan_json")) else None
+        instruction = edit if edit else (sess["instruction"] or "")
+        path, plan, total = await asyncio.to_thread(build_montage, paths, instruction, out, prev, progress)
+        db.update_montage_session(sid, status="done", plan_json=_json.dumps(plan, ensure_ascii=False))
+
+        if os.path.getsize(path) / 1048576 > 48:   # ліміт Telegram Bot API — 50 МБ
+            small = path.replace(".mp4", "_s.mp4")
+            kbps = int(44 * 8192 / max(total, 1)) - 130
+            await asyncio.to_thread(
+                lambda: subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c:v", "libx264",
+                                        "-preset", "veryfast", "-b:v", f"{kbps}k", "-c:a", "copy", small], check=True))
+            path = small
+        caption = (f"🎞 Готово: {total:.0f} с, сцен: {len(plan['scenes'])}, мова: {plan['language']}, "
+                   f"{'зі звуком кліпів' if plan['keep_audio'] else 'без звуку (озвучиш окремо)'}.")
+        with open(path, "rb") as fh:
+            await context.bot.send_video(
+                chat_id, fh, caption=caption, supports_streaming=True, width=1080, height=1920,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✏️ Правка (голосом/текстом)", callback_data=f"montage_edit:{sid}")],
+                    [InlineKeyboardButton("🔄 Перемонтувати з нуля", callback_data=f"montage_redo:{sid}")],
+                    [InlineKeyboardButton("✅ Закрити", callback_data=f"montage_close:{sid}")],
+                ]),
+                read_timeout=180, write_timeout=180,
+            )
+        await status_msg.delete()
+    except Exception as e:
+        logger.exception("Montage: помилка")
+        db.update_montage_session(sid, status="waiting")
+        await status_msg.edit_text(
+            f"❌ Монтаж не вдався: {str(e)[:300]}",
+            reply_markup=_montage_buttons(sid, with_instruction=bool(sess.get("instruction"))),
+        )
+    finally:
+        for p in paths + [out, out.replace(".mp4", "_s.mp4")]:
+            if os.path.exists(p):
+                os.remove(p)
+
+
 async def handle_carousel_caption_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Вільний текст обробляємо ЛИШЕ якщо є карусель, що очікує на підпис —
     інакше нічого не робимо (щоб не заважати іншим сценаріям бота)."""
@@ -1592,6 +1796,8 @@ async def handle_carousel_caption_text(update: Update, context: ContextTypes.DEF
         return
     carousel_id = context.chat_data.get("pending_carousel_id")
     if not carousel_id:
+        # Немає каруселі, що чекає підпис → можливо, це текстова інструкція монтажу
+        await _montage_take_instruction(update, context, (update.message.text or "").strip())
         return
 
     caption = (update.message.text or "").strip()
@@ -2594,6 +2800,7 @@ async def _post_init(app: Application):
         BotCommand("failed_videos", "Відео, де обробка впала (є «спробувати ще раз»)"),
         BotCommand("test_ig", "Перевірка підключення до Instagram (нічого не публікує)"),
         BotCommand("scan_drive", "Перевірити нові відео в Google Drive"),
+        BotCommand("montage", "Монтаж із кількох кліпів: папка на Drive + голосова інструкція"),
         BotCommand("process_url", "Обробити відео за посиланням (якщо файл >20MB)"),
         BotCommand("nocap", "Опублікувати карусель без підпису"),
         BotCommand("cancel", "Скасувати карусель, що очікує на підпис"),
@@ -2670,6 +2877,10 @@ def main():
     app.add_handler(MessageHandler(filters.Text([BTN_YOUTUBE_FAILED]), cmd_youtube_failed))
     app.add_handler(MessageHandler(filters.Text([BTN_STATS]), cmd_stats))
     app.add_handler(MessageHandler(filters.Text([BTN_FAILED]), cmd_failed_videos))
+    app.add_handler(MessageHandler(filters.Text([BTN_MONTAGE]), cmd_montage))
+    app.add_handler(CommandHandler("montage", cmd_montage))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(CallbackQueryHandler(handle_montage_callback, pattern=r"^montage_"))
     # Вільний текст — тільки для підпису каруселі, що очікує на нього (див.
     # handle_carousel_caption_text: якщо очікування немає — нічого не робить).
     # Реєструємо останнім, щоб не заважати командам вище.

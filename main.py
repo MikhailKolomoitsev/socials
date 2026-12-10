@@ -1762,8 +1762,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not media:
         return
     note = await update.message.reply_text("🎙 Розпізнаю голосове...")
-    path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_voice.ogg")
-    piece = path.replace("_voice.ogg", "_vo.ogg")
+    # Whisper визначає формат за розширенням, а аудіофайлом можуть прислати wav/mp3/m4a
+    ext = os.path.splitext(getattr(media, "file_name", None) or "")[1].lower() or ".ogg"
+    stem = os.path.join(TMP_DIR, uuid.uuid4().hex)
+    path, piece = f"{stem}_voice{ext}", f"{stem}_vo.mp3"
     try:
         tg_file = await media.get_file()
         await tg_file.download_to_drive(path)
@@ -1785,11 +1787,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             duration, phrases = await asyncio.to_thread(montage_voice.cut, path, words, parts["ranges"], piece)
             spoken = " ".join(p["text"] for p in phrases)
             # вирізаний шматок повертаємо в чат: його можна переслухати, а
-            # Telegram file_id заодно служить сховищем (переживає редеплой)
+            # Telegram file_id заодно служить сховищем (переживає редеплой).
+            # Саме аудіофайлом: голосові від інших у власника можуть бути
+            # заборонені в приватності (Voice_messages_forbidden).
             with open(piece, "rb") as fh:
-                sent = await update.message.reply_voice(
-                    fh, caption=f"✂️ Це піде озвучкою ({duration:.0f} с): «{spoken[:800]}»")
-            media_out = sent.voice or sent.audio
+                sent = await update.message.reply_audio(
+                    fh, filename="ozvuchka.mp3", title="Озвучка",
+                    caption=f"✂️ Це піде озвучкою ({duration:.0f} с): «{spoken[:800]}»")
+            media_out = sent.audio or sent.document
             db.update_montage_session(sess["id"], voiceover=json.dumps(
                 {"file_id": media_out.file_id, "duration": round(duration, 2), "phrases": phrases},
                 ensure_ascii=False))
@@ -1899,7 +1904,7 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
         instruction = edit if edit else (sess["instruction"] or "")
         voice = _json.loads(sess["voiceover"]) if sess.get("voiceover") else None
         if voice:
-            voice["path"] = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_vo.ogg")
+            voice["path"] = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_vo.mp3")
             paths_extra.append(voice["path"])
             await (await context.bot.get_file(voice["file_id"])).download_to_drive(voice["path"])
         path, plan, total = await asyncio.to_thread(build_montage, paths, instruction, out, prev, progress, voice)

@@ -74,7 +74,7 @@ def split(words: list, prior: str = "") -> dict:
 
 def cut(src: str, words: list, ranges: list, out_path: str) -> tuple:
     """
-    Вирізає шматки озвучки у out_path (ogg/opus). Повертає (тривалість,
+    Вирізає шматки озвучки у out_path (mp3). Повертає (тривалість,
     фрази з таймкодами вже вирізаного аудіо — для планувальника).
     """
     parts, phrases, offset = [], [], 0.0
@@ -94,5 +94,5 @@ def cut(src: str, words: list, ranges: list, out_path: str) -> tuple:
     labels = "".join(f"[p{n}]" for n in range(len(ranges)))
     parts.append(f"{labels}concat=n={len(ranges)}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]")
     cancel.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", ";".join(parts),
-                    "-map", "[a]", "-c:a", "libopus", "-b:a", "64k", out_path], check=True, capture_output=True)
+                    "-map", "[a]", "-c:a", "libmp3lame", "-b:a", "128k", out_path], check=True, capture_output=True)
     return offset, phrases

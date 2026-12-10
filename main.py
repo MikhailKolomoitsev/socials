@@ -1601,6 +1601,7 @@ def _montage_buttons(sid: int, with_instruction: bool) -> InlineKeyboardMarkup:
     if with_instruction:
         rows.append([InlineKeyboardButton("✅ Монтуй за цією інструкцією", callback_data=f"montage_go:{sid}:inst")])
     rows.append([InlineKeyboardButton("🪄 Автомонтаж (без інструкції)", callback_data=f"montage_go:{sid}:auto")])
+    rows.append([InlineKeyboardButton("🎙 Додати озвучку", callback_data=f"montage_vo:{sid}")])
     rows.append([InlineKeyboardButton("✖️ Скасувати", callback_data=f"montage_close:{sid}")])
     return InlineKeyboardMarkup(rows)
 
@@ -1627,8 +1628,8 @@ async def cmd_montage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"1) Відкрий папку й завантаж кліпи:\n{url}\n\n"
         "2) Надішли сюди голосове (або текст): що це за відео, у якому порядку, "
         "що підкреслити, яка мова, чи лишати звук кліпів.\n"
-        "🎙 Озвучку можна начитати тут же: скажи «а тепер озвуч оцим» і читай текст — виріжу "
-        "саме цей шматок і підставлю у відео.\n\n"
+        "🎙 Озвучка: кнопка «Додати озвучку» й окреме голосове (або в тому ж голосовому "
+        "скажи «а тепер озвуч оцим»).\n\n"
         "3) Натисни кнопку нижче. Без інструкції — «Автомонтаж».",
         reply_markup=_montage_buttons(sid, with_instruction=False),
         disable_web_page_preview=True,
@@ -1641,6 +1642,9 @@ async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAUL
     sess = db.get_active_montage_session(update.effective_chat.id)
     if not sess or not (text or new_voice):
         return
+    if sess["status"] in ("voicing", "voicing_done"):
+        sess["status"] = "editing" if sess["status"] == "voicing_done" else "waiting"
+        db.update_montage_session(sess["id"], status=sess["status"])
     if sess["status"] == "editing":
         db.update_montage_session(sess["id"], status="rendering")
         await _run_montage(update.effective_chat.id, context, db.get_montage_session(sess["id"]),
@@ -1662,8 +1666,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     from pipeline.montage import voice as montage_voice
     sess = db.get_active_montage_session(update.effective_chat.id)
-    if not sess or sess["status"] not in ("waiting", "editing"):
+    if not sess or sess["status"] not in ("waiting", "editing", "voicing", "voicing_done"):
         return
+    voicing = sess["status"].startswith("voicing")
     media = update.message.voice or update.message.audio
     if not media:
         return
@@ -1678,7 +1683,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await note.edit_text("🤷 Нічого не розібрав у голосовому — спробуй ще раз.")
             return
         parts = {"ranges": [], "instruction": text, "remove": False}
-        if words:
+        if voicing:                      # кнопка «Додати озвучку» — усе повідомлення
+            if not words:
+                await note.edit_text("🤷 Не розібрав слів — надішли озвучку ще раз.")
+                return
+            parts = {"ranges": [(0, len(words) - 1)], "instruction": "", "remove": False}
+        elif words:
             parts = await asyncio.to_thread(montage_voice.split, words, sess["instruction"] or "")
         if parts["remove"]:
             db.update_montage_session(sess["id"], voiceover=None)
@@ -1733,6 +1743,15 @@ async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_
         return
     if sess["status"] == "rendering":
         await q.answer("Монтаж уже триває…")
+        return
+    if action == "montage_vo":
+        # наступне голосове — озвучка цілком; voicing_done = після монтажу одразу перемонтувати
+        done = sess["status"] in ("done", "editing", "voicing_done")
+        db.update_montage_session(sid, status="voicing_done" if done else "voicing")
+        await q.answer()
+        await q.message.reply_text(
+            "🎙 Надішли голосове з текстом озвучки — воно піде у відео повністю."
+            + (" Після цього одразу перемонтую." if done else ""))
         return
     await q.answer("Запускаю")
     await q.edit_message_reply_markup(reply_markup=None)
@@ -1797,6 +1816,8 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
                 chat_id, fh, caption=caption, supports_streaming=True, width=1080, height=1920,
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("✏️ Правка (голосом/текстом)", callback_data=f"montage_edit:{sid}")],
+                    [InlineKeyboardButton("🎙 Замінити озвучку" if voice else "🎙 Додати озвучку",
+                                          callback_data=f"montage_vo:{sid}")],
                     [InlineKeyboardButton("🔄 Перемонтувати з нуля", callback_data=f"montage_redo:{sid}")],
                     [InlineKeyboardButton("✅ Закрити", callback_data=f"montage_close:{sid}")],
                 ]),

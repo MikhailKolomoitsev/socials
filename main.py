@@ -64,7 +64,9 @@ Telegram бот — точка входу.
      часу на цьому кроці і Є підтвердженням)
 """
 
+from pipeline import cancel
 import asyncio
+import functools
 import html
 import json
 import logging
@@ -175,6 +177,86 @@ def _main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 
 # ── Команди ───────────────────────────────────────────────────────────────────
+
+_heavy_lock = asyncio.Lock()   # важка обробка відео — по одній, решта чекає в черзі
+
+
+async def _run_cancellable(bot, chat_id: int, title: str, factory, heavy: bool = False, key: str = "") -> bool:
+    """Виконує factory() з окремим повідомленням-кнопкою «✖️ Скасувати».
+    Повертає False, якщо користувач скасував дію."""
+    async def job():
+        if heavy:
+            async with _heavy_lock:
+                await factory()
+        else:
+            await factory()
+
+    job_id = cancel.start(job, key)
+    note = None
+    try:
+        queued = " (у черзі — чекає на попередню)" if heavy and _heavy_lock.locked() else ""
+        note = await bot.send_message(
+            chat_id, f"⚙️ {title}{queued}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Скасувати", callback_data=f"cancel_job:{job_id}")]]),
+        )
+    except Exception as e:
+        logger.warning(f"Не вдалось надіслати кнопку скасування: {e}")
+    done = False
+    try:
+        done = await cancel.wait(job_id)
+        return done
+    finally:
+        if note:
+            try:
+                if done:
+                    await note.delete()
+                else:
+                    await note.edit_text(f"✖️ Зупинено: {title}")
+            except Exception:
+                pass
+
+
+def cancellable(title: str, heavy: bool = False, restore=None):
+    """Декоратор хендлера: дія отримує кнопку скасування. restore(data) повертає
+    кнопку, яку треба повернути на повідомлення, якщо дію скасували."""
+    def wrap(handler):
+        @functools.wraps(handler)
+        async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            if not is_allowed(update):
+                return
+            query = update.callback_query
+            if query and query.data.endswith("_cancel"):     # «Ні» в діалозі — миттєво
+                return await handler(update, context)
+            key = f"{handler.__name__}:{query.data}" if query else ""
+            if key and cancel.is_running(key):
+                await query.answer("Уже виконується…")
+                return
+            done = await _run_cancellable(
+                context.bot, update.effective_chat.id, title,
+                lambda: handler(update, context), heavy=heavy, key=key,
+            )
+            if not done and query and restore:
+                await query.answer()
+                try:
+                    await query.edit_message_text("✖️ Скасовано.",
+                                                  reply_markup=InlineKeyboardMarkup([[restore(query.data)]]))
+                except Exception as e:
+                    logger.warning(f"Не вдалось повернути кнопку: {e}")
+        return wrapper
+    return wrap
+
+
+async def handle_cancel_job_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_allowed(update):
+        await query.answer()
+        return
+    if cancel.cancel(query.data.split(":", 1)[1]):
+        await query.answer("Зупиняю…")
+    else:
+        await query.answer("Ця дія вже завершилась")
+        await query.edit_message_reply_markup(reply_markup=None)
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
@@ -684,6 +766,7 @@ async def handle_youtube_failed_page_callback(update: Update, context: ContextTy
     await query.edit_message_text(text, reply_markup=markup)
 
 
+@cancellable("Публікація в YouTube", restore=lambda d: InlineKeyboardButton("📺 Опублікувати в YouTube", callback_data=d))
 async def handle_publish_youtube_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Кнопка "📺" зі списку "Неопубліковані Shorts" (publish_yt:<video_id>) —
@@ -860,6 +943,7 @@ async def cmd_test_ig(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@cancellable("Публікація в Instagram Reels", restore=lambda d: InlineKeyboardButton("🎞 Відправити у рілс", callback_data=d))
 async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Кнопка "📸 Запостити в Instagram" / "🔁 Відправити повторно"
@@ -899,7 +983,8 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
     # порізав охоплення. Fallback на s3_url для старих записів без варіанту.
     video_url = video.get("s3_url_instagram") or video["s3_url"]
     try:
-        media_id = publish_reel(
+        media_id = await asyncio.to_thread(
+            publish_reel,
             video_url=video_url,
             caption=insta_caption,
             cover_url=video.get("cover_s3_url"),
@@ -914,6 +999,7 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
         await query.edit_message_text(f"❌ Помилка публікації в Instagram: {e}")
 
 
+@cancellable("Нова обкладинка")
 async def handle_regen_cover_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Кнопка "🌟 Яскравіше" / "🌑 Похмуріше" / "🎨 Незвичніше"
@@ -973,6 +1059,7 @@ async def handle_regen_cover_callback(update: Update, context: ContextTypes.DEFA
     )
 
 
+@cancellable("Відправка в TikTok (TikTok міг уже отримати файл)", restore=lambda d: InlineKeyboardButton("📤 Відправити в TikTok", callback_data=d))
 async def handle_publish_tiktok_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Кнопка "📤 Відправити в TikTok" / "🔁 Відправити повторно"
@@ -1104,6 +1191,7 @@ async def handle_failed_videos_page_callback(update: Update, context: ContextTyp
     await query.edit_message_text(text, reply_markup=markup)
 
 
+@cancellable("Повторна обробка відео", heavy=True)
 async def handle_retry_failed_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Кнопка "🔁 Спробувати ще раз" (retry_failed:<failed_id>) — перезавантажує
@@ -1222,6 +1310,7 @@ async def cmd_dm_blast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@cancellable("Розсилка в Instagram Direct (надіслане не відкликається)")
 async def handle_dm_blast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1647,8 +1736,8 @@ async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAUL
         db.update_montage_session(sess["id"], status=sess["status"])
     if sess["status"] == "editing":
         db.update_montage_session(sess["id"], status="rendering")
-        await _run_montage(update.effective_chat.id, context, db.get_montage_session(sess["id"]),
-                           edit=text or "Підлаштуй монтаж під нову озвучку.")
+        _start_montage(update.effective_chat.id, context, db.get_montage_session(sess["id"]),
+                       edit=text or "Підлаштуй монтаж під нову озвучку.")
         return
     if sess["status"] != "waiting":
         return
@@ -1756,12 +1845,27 @@ async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_
     await q.answer("Запускаю")
     await q.edit_message_reply_markup(reply_markup=None)
     if action == "montage_redo":
-        db.update_montage_session(sid, status="rendering", plan_json=None)
+        db.update_montage_session(sid, status="rendering")
     else:  # montage_go:<id>:inst|auto
         if (parts[2] if len(parts) > 2 else "auto") == "auto":
             db.update_montage_session(sid, instruction="")
-        db.update_montage_session(sid, status="rendering", plan_json=None)
-    await _run_montage(chat_id, context, db.get_montage_session(sid))
+        db.update_montage_session(sid, status="rendering")
+    _start_montage(chat_id, context, db.get_montage_session(sid))
+
+
+def _start_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: dict, edit: str = None) -> None:
+    """Монтаж у фоні, щоб бот приймав натискання «Скасувати» під час рендеру."""
+    async def go():
+        done = await _run_cancellable(context.bot, chat_id, "Монтаж",
+                                      lambda: _run_montage(chat_id, context, sess, edit=edit), heavy=True)
+        if not done:
+            fresh = db.get_montage_session(sess["id"])
+            if fresh["status"] == "rendering":
+                db.update_montage_session(sess["id"], status="done" if fresh.get("plan_json") else "waiting")
+            await context.bot.send_message(
+                chat_id, "Монтаж скасовано. Кліпи в папці лишились.",
+                reply_markup=_montage_buttons(sess["id"], with_instruction=bool(fresh.get("instruction"))))
+    context.application.create_task(go())
 
 
 async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: dict, edit: str = None):
@@ -1805,7 +1909,7 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
             small = path.replace(".mp4", "_s.mp4")
             kbps = int(44 * 8192 / max(total, 1)) - 130
             await asyncio.to_thread(
-                lambda: subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c:v", "libx264",
+                lambda: cancel.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c:v", "libx264",
                                         "-preset", "veryfast", "-b:v", f"{kbps}k", "-c:a", "copy", small], check=True))
             path = small
         caption = (f"🎞 Готово: {total:.0f} с, сцен: {len(plan['scenes'])}, мова: {plan['language']}, "
@@ -1928,6 +2032,7 @@ async def handle_cancel_carousel_callback(update: Update, context: ContextTypes.
 
 # ── Обробка відео ─────────────────────────────────────────────────────────────
 
+@cancellable("Обробка відео за посиланням", heavy=True)
 async def cmd_process_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /process_url <https://...>  — завантажити відео за посиланням.
@@ -2025,6 +2130,7 @@ async def cmd_scan_drive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@cancellable("Обробка відео з Drive", heavy=True)
 async def handle_drive_process_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обробляє натискання кнопки для конкретного файлу з Drive."""
     query = update.callback_query
@@ -2046,6 +2152,7 @@ async def handle_drive_process_callback(update: Update, context: ContextTypes.DE
     await _process_video_file(update, context, msg, local_path, filename)
 
 
+@cancellable("Обробка відео", heavy=True)
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
@@ -2121,6 +2228,9 @@ async def _auto_publish_youtube(
         )
         db.set_youtube_published(video_id, yt_video_id)
         return _youtube_result_line(yt_video_id, publish_at) + "\n\n", False
+    except (asyncio.CancelledError, cancel.Cancelled):
+        db.clear_youtube_slot(video_id)
+        raise
     except Exception as e:
         db.clear_youtube_slot(video_id)
         logger.warning(f"YouTube publish failed: {e}", exc_info=True)
@@ -2583,7 +2693,7 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
         # батчі мовчки лишались би необробленими до наступного поллінгу
         # (а якщо цей же виняток повторюється — то й довше). Кожен файл
         # тепер повністю ізольований від сусідів у батчі.
-        try:
+        async def handle_file(file_id=file_id, filename=filename, size_mb=size_mb):
             msg = await context.bot.send_message(
                 chat_id=chat_id,
                 text=f"📂 Знайшов нове відео у Google Drive:\n<code>{html.escape(filename)}</code> ({size_mb} MB)\n\n⏳ Завантажую і починаю обробку...",
@@ -2595,10 +2705,17 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 unmark_processing(file_id)
                 await msg.edit_text(f"❌ Не вдалось завантажити «{filename}» з Drive: {e}")
-                continue
+                return
 
             db.mark_drive_file(file_id, filename)
             await _process_drive_file(context.application, chat_id, msg, local_path, filename, file_id)
+
+        try:
+            done = await _run_cancellable(context.bot, chat_id, f"Обробка «{filename}» з Drive",
+                                          handle_file, heavy=True)
+            if not done:
+                db.mark_drive_file(file_id, filename)   # скасоване не підхоплюємо знову
+                unmark_processing(file_id)
         except Exception as e:
             # _process_drive_file сама ловить майже все — сюди потрапляють
             # лише збої "навколо" неї (send_message, edit_text тощо). Не
@@ -2872,6 +2989,7 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init).build()
 
+    app.add_handler(CallbackQueryHandler(handle_cancel_job_callback, pattern=r"^cancel_job:"))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("queue", cmd_queue))
@@ -2889,15 +3007,15 @@ def main():
     app.add_handler(CommandHandler("dm_blast", cmd_dm_blast))
     app.add_handler(CommandHandler("cleanup_old", cmd_cleanup_old))
     app.add_handler(CommandHandler("cleanup_published", cmd_cleanup_published))
-    app.add_handler(CommandHandler("process_url", cmd_process_url))
+    app.add_handler(CommandHandler("process_url", cmd_process_url, block=False))
     app.add_handler(CommandHandler("scan_drive", cmd_scan_drive))
-    app.add_handler(CallbackQueryHandler(handle_drive_process_callback, pattern=r"^drive_process:"))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
-    app.add_handler(CallbackQueryHandler(handle_publish_ig_callback, pattern=r"^publish_ig:"))
-    app.add_handler(CallbackQueryHandler(handle_publish_tiktok_callback, pattern=r"^publish_tt:"))
-    app.add_handler(CallbackQueryHandler(handle_regen_cover_callback, pattern=r"^regen_cover:"))
-    app.add_handler(CallbackQueryHandler(handle_publish_youtube_callback, pattern=r"^publish_yt:"))
-    app.add_handler(CallbackQueryHandler(handle_retry_failed_callback, pattern=r"^retry_failed:"))
+    app.add_handler(CallbackQueryHandler(handle_drive_process_callback, pattern=r"^drive_process:", block=False))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video, block=False))
+    app.add_handler(CallbackQueryHandler(handle_publish_ig_callback, pattern=r"^publish_ig:", block=False))
+    app.add_handler(CallbackQueryHandler(handle_publish_tiktok_callback, pattern=r"^publish_tt:", block=False))
+    app.add_handler(CallbackQueryHandler(handle_regen_cover_callback, pattern=r"^regen_cover:", block=False))
+    app.add_handler(CallbackQueryHandler(handle_publish_youtube_callback, pattern=r"^publish_yt:", block=False))
+    app.add_handler(CallbackQueryHandler(handle_retry_failed_callback, pattern=r"^retry_failed:", block=False))
     app.add_handler(CallbackQueryHandler(handle_tiktok_pending_page_callback, pattern=r"^tp_page:"))
     app.add_handler(CallbackQueryHandler(handle_ig_pending_page_callback, pattern=r"^ip_page:"))
     app.add_handler(CallbackQueryHandler(handle_hide_ig_callback, pattern=r"^hide_ig:"))
@@ -2907,7 +3025,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_youtube_failed_page_callback, pattern=r"^yf_page:"))
     app.add_handler(CallbackQueryHandler(handle_stats_page_callback, pattern=r"^st_page:"))
     app.add_handler(CallbackQueryHandler(handle_failed_videos_page_callback, pattern=r"^fv_page:"))
-    app.add_handler(CallbackQueryHandler(handle_dm_blast_callback, pattern=r"^dm_blast_(confirm|cancel)$"))
+    app.add_handler(CallbackQueryHandler(handle_dm_blast_callback, pattern=r"^dm_blast_(confirm|cancel)$", block=False))
     app.add_handler(CallbackQueryHandler(handle_cleanup_callback, pattern=r"^cleanup_(confirm|cancel)$"))
     app.add_handler(CallbackQueryHandler(handle_cleanup_published_callback, pattern=r"^cleanup_pub_(confirm|cancel)$"))
     app.add_handler(CommandHandler("nocap", cmd_nocap))

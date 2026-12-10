@@ -1,6 +1,7 @@
 """ffmpeg-рушій монтажу: сцени → проміжні кліпи → xfade-переходи → фінал
 (прогрес-бар у кольорах чакр, зерно, віньєтка)."""
 
+from pipeline import cancel
 import json
 import logging
 import os
@@ -33,7 +34,7 @@ def _tmp(ext: str) -> str:
 
 
 def _run(cmd: list, what: str) -> None:
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = cancel.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         tail = "\n".join(r.stderr.strip().splitlines()[-8:])
         raise RuntimeError(f"ffmpeg ({what}): {tail}")
@@ -41,7 +42,7 @@ def _run(cmd: list, what: str) -> None:
 
 def probe(path: str) -> dict:
     """{'duration','width','height','has_audio'} — для кліпів і проміжних файлів."""
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+    r = cancel.run(["ffprobe", "-v", "error", "-show_entries",
                         "stream=codec_type,width,height:format=duration", "-of", "json", path],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -208,7 +209,7 @@ def _rainbow_bar() -> str:
 
 
 def probe_duration(path: str) -> float:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+    r = cancel.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
                        capture_output=True, text=True, check=True)
     return float(r.stdout.strip())
 

@@ -17,6 +17,9 @@ from datetime import datetime, timedelta
 
 import requests
 
+from pipeline import cancel
+
+
 import db
 from config import (
     INSTAGRAM_ACCESS_TOKEN,
@@ -142,6 +145,7 @@ def publish_reel(video_url: str, caption: str, cover_url: str = None) -> str:
     access_token, ig_user_id = _get_valid_token_and_user_id()
     container_id = _create_container(ig_user_id, access_token, video_url, caption, cover_url)
     _wait_for_container(container_id, access_token)
+    cancel.check()          # останній момент, коли ще можна не публікувати
     return _publish_container(ig_user_id, access_token, container_id)
 
 
@@ -174,6 +178,7 @@ def publish_carousel(image_urls: list, caption: str) -> str:
 
     container_id = _create_carousel_container(ig_user_id, access_token, child_ids, caption)
     _wait_for_container(container_id, access_token)
+    cancel.check()          # останній момент, коли ще можна не публікувати
     return _publish_container(ig_user_id, access_token, container_id)
 
 
@@ -263,7 +268,7 @@ def _wait_for_container(container_id: str, access_token: str, max_retries: int =
             network_errors += 1
             if network_errors >= 4:
                 raise
-            time.sleep(15)
+            cancel.sleep(15)
             continue
         network_errors = 0
         resp.raise_for_status()
@@ -276,7 +281,7 @@ def _wait_for_container(container_id: str, access_token: str, max_retries: int =
         elif status in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"Instagram processing failed: {data}")
 
-        time.sleep(15)
+        cancel.sleep(15)
 
     raise TimeoutError("Instagram container processing timed out")
 

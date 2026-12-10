@@ -17,6 +17,8 @@ from datetime import datetime
 
 import requests
 
+from pipeline import cancel
+
 import db
 from config import (
     TIKTOK_ACCESS_TOKEN,
@@ -248,7 +250,7 @@ def _wait_for_publish(publish_id: str, headers: dict, max_retries: int = 40, pol
         elif status in ("FAILED", "CANCELLED"):
             raise RuntimeError(f"TikTok publish failed: {data}")
 
-        time.sleep(poll_interval)
+        cancel.sleep(poll_interval)
 
     logger.warning(
         f"TikTok publish_id={publish_id}: статус не підтвердився за "

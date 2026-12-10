@@ -1,6 +1,7 @@
 """Pillow-малювання для режиму «Монтаж»: плашки-підписи та кодові вставки
 (титул з чакрами, неонові хвилі з лічильником Гц, картка «Важливо», фінал)."""
 
+from pipeline import cancel
 import math
 import os
 import random
@@ -215,6 +216,14 @@ def render_generated(kind: str, spec: dict, dur: float, out_path: str) -> None:
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for i in range(n):
+            try:
+                cancel.check()
+            except cancel.Cancelled:
+                p.kill()
+                p.wait()
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+                raise
             t = i / FPS
             if kind == "title":
                 fr = _title_frame(bg, spec.get("text", ""), spec.get("sub", ""), t, dur)

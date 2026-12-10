@@ -4,6 +4,7 @@ FFmpeg обробка відео:
   2. Burn-in субтитрів з .srt файлу
 """
 
+from pipeline import cancel
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def to_standard_mp4(input_path: str) -> str:
         "-movflags", "+faststart",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = cancel.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise RuntimeError(f"ffmpeg помилка (to_standard_mp4): {tail}")
@@ -84,7 +85,7 @@ def remove_silence(input_path: str, silence_threshold: float = -35.0, min_silenc
 
     if not keep_segments or len(keep_segments) == 1 and keep_segments[0] == (0.0, duration):
         # Тиші не знайдено — просто копіюємо файл без перекодування.
-        result = subprocess.run(
+        result = cancel.run(
             ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", output_path],
             capture_output=True, text=True,
         )
@@ -98,7 +99,7 @@ def remove_silence(input_path: str, silence_threshold: float = -35.0, min_silenc
 
 
 def _probe_duration(path: str) -> float:
-    result = subprocess.run(
+    result = cancel.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", path],
         capture_output=True, text=True,
     )
@@ -148,7 +149,7 @@ def split_video(input_path: str, num_parts: int = 2) -> list:
             "-movflags", "+faststart",
             output_path,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = cancel.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             tail = "\n".join(result.stderr.strip().splitlines()[-15:])
             raise RuntimeError(f"ffmpeg помилка (split частина {i + 1}): {tail}")
@@ -164,7 +165,7 @@ def _detect_silence(path: str, threshold_db: float, min_duration: float) -> list
         "-af", f"silencedetect=noise={threshold_db}dB:d={min_duration}",
         "-f", "null", "-",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = cancel.run(cmd, capture_output=True, text=True)
     stderr = result.stderr
 
     starts = [float(m) for m in re.findall(r"silence_start:\s*([\d.]+)", stderr)]
@@ -215,7 +216,7 @@ def _trim_and_concat(input_path: str, segments: list, output_path: str):
                 "-avoid_negative_ts", "make_zero",
                 seg_path,
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = cancel.run(cmd, capture_output=True, text=True)
             if result.returncode != 0:
                 tail = "\n".join(result.stderr.strip().splitlines()[-10:])
                 raise RuntimeError(f"ffmpeg помилка (trim сегмент {i}): {tail}")
@@ -237,7 +238,7 @@ def _trim_and_concat(input_path: str, segments: list, output_path: str):
             "-movflags", "+faststart",
             output_path,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = cancel.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             tail = "\n".join(result.stderr.strip().splitlines()[-10:])
             raise RuntimeError(f"ffmpeg помилка (concat): {tail}")
@@ -285,7 +286,7 @@ def normalize_vertical(input_path: str, width: int = 1080, height: int = 1920) -
         "-movflags", "+faststart",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = cancel.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-15:])
         raise RuntimeError(f"ffmpeg помилка (normalize_vertical): {tail}")
@@ -375,7 +376,7 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
             "-movflags", "+faststart",
             output_path,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = cancel.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             tail = "\n".join(result.stderr.strip().splitlines()[-15:])
             raise RuntimeError(f"ffmpeg помилка (burn_subtitles + overlays): {tail}")
@@ -404,7 +405,7 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
 
 def _probe_resolution(path: str) -> tuple:
     """Повертає (width, height) відео через ffprobe."""
-    result = subprocess.run(
+    result = cancel.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height", "-of", "json", path,
@@ -430,7 +431,7 @@ def has_audio_stream(path: str) -> bool:
     а не падали в "⚠️ Невдалі відео" — retry там однаково не допоміг би,
     бо звуку в самому файлі просто немає.
     """
-    result = subprocess.run(
+    result = cancel.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "a",
             "-show_entries", "stream=index", "-of", "json", path,
@@ -466,7 +467,7 @@ def extract_audio(video_path: str) -> str:
         "-ar", "16000",          # 16kHz — оптимально для Whisper
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = cancel.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-10:])
         raise RuntimeError(f"ffmpeg помилка (extract_audio): {tail}")

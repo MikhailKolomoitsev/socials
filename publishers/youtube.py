@@ -26,6 +26,8 @@ from datetime import datetime, timedelta
 
 import requests
 
+from pipeline import cancel
+
 import db
 from config import YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET
 
@@ -165,6 +167,7 @@ def publish_short(
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
     response = None
     while response is None:
+        cancel.check()
         status, response = request.next_chunk()
         if status:
             logger.info(f"YouTube upload: {int(status.progress() * 100)}%")

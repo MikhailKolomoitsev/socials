@@ -19,6 +19,7 @@
 вставки, що вдались), і відео обробляється як раніше.
 """
 
+from pipeline import cancel
 import json
 import logging
 import os
@@ -224,7 +225,7 @@ def _render_clip(image_path: str, out_path: str) -> None:
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
         "-an", "-movflags", "+faststart", out_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = cancel.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-10:])
         raise RuntimeError(f"ffmpeg помилка (broll clip): {tail}")

@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from pipeline import cancel
+
 import db
 
 GRAPH_URL = "https://graph.instagram.com/v23.0"
@@ -180,6 +182,6 @@ def run_broadcast(
         except Exception as e:
             db.log_dm_sent(igsid, "failed", str(e))
             result["failed"].append({"igsid": igsid, "error": str(e)})
-        time.sleep(delay_seconds)
+        cancel.sleep(delay_seconds)
 
     return result

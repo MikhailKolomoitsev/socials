@@ -1,5 +1,6 @@
 """GPT-4o складає план монтажу: дивиться на кадри кліпів і читає інструкцію."""
 
+from pipeline import cancel
 import base64
 import json
 import logging
@@ -52,7 +53,7 @@ def _frames_b64(path: str, duration: float) -> list:
     out = []
     for frac in (0.25, 0.65):
         jpg = os.path.join(TMP_DIR, f"{os.urandom(6).hex()}_f.jpg")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{max(0.0, duration * frac):.2f}",
+        cancel.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{max(0.0, duration * frac):.2f}",
                         "-i", path, "-frames:v", "1", "-vf", "scale=360:-2", jpg], capture_output=True)
         if os.path.exists(jpg):
             with open(jpg, "rb") as f:

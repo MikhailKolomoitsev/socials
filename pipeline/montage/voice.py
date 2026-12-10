@@ -4,6 +4,7 @@
 GPT показує, які з них — озвучка, ffmpeg вирізає саме цей шматок.
 """
 
+from pipeline import cancel
 import json
 import subprocess
 
@@ -92,6 +93,6 @@ def cut(src: str, words: list, ranges: list, out_path: str) -> tuple:
         offset += b - a
     labels = "".join(f"[p{n}]" for n in range(len(ranges)))
     parts.append(f"{labels}concat=n={len(ranges)}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", ";".join(parts),
+    cancel.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", ";".join(parts),
                     "-map", "[a]", "-c:a", "libopus", "-b:a", "64k", out_path], check=True, capture_output=True)
     return offset, phrases

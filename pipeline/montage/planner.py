@@ -61,7 +61,7 @@ def _frames_b64(path: str, duration: float) -> list:
     return out
 
 
-def plan_montage(clips: list, instruction: str, prev_plan: dict = None) -> dict:
+def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: dict = None) -> dict:
     """clips: [{"idx","name","path","info"}]. Повертає нормалізований план."""
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY не задано")
@@ -78,6 +78,12 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None) -> dict:
     if prev_plan:
         text += ("\n\nПОПЕРЕДНІЙ ПЛАН (автор просить його ПРАВИТИ згідно з інструкцією вище; "
                  "решту лиши як є):\n" + json.dumps(prev_plan, ensure_ascii=False))
+    if voice:
+        timed = "\n".join(f"{p['start']:.1f} с: {p['text']}" for p in voice["phrases"])
+        text += (f"\n\nЄ ОЗВУЧКА автора ({voice['duration']:.1f} с), вона буде звуком ролика:\n{timed}\n"
+                 f"Сума тривалостей сцен має бути приблизно {voice['duration'] + 1.5:.0f} с. Порядок і сцени "
+                 "підбирай під те, що саме звучить у цей момент. Підписів дуже мало (не дублюй озвучку). "
+                 "language — мова озвучки.")
     content = [{"type": "text", "text": text}]
     for c in clips:
         for b in _frames_b64(c["path"], c["info"]["duration"]):

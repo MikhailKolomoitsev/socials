@@ -139,6 +139,7 @@ def init_db():
                 instruction TEXT,
                 plan_json TEXT,
                 status TEXT NOT NULL DEFAULT 'waiting',  -- waiting|rendering|done|editing|closed
+                voiceover TEXT,  -- JSON: file_id вирізаного шматка, тривалість, фрази
                 created_at TEXT DEFAULT (datetime('now'))
             );
 
@@ -176,6 +177,7 @@ def _migrate(conn):
 
     # instagram_carousel підтримка в черзі публікацій
     add_column_if_missing("publish_queue", "carousel_id", "carousel_id INTEGER")
+    add_column_if_missing("montage_sessions", "voiceover", "voiceover TEXT")
 
     # Окреме відео (інший стиль субтитрів) для Instagram — щоб платформи не
     # розпізнавали TikTok- і Instagram-версію як дублікат одна одної і не
@@ -1003,7 +1005,7 @@ def get_active_montage_session(chat_id: int) -> Optional[dict]:
 
 
 def update_montage_session(session_id: int, **fields) -> None:
-    allowed = {"instruction", "plan_json", "status"}
+    allowed = {"instruction", "plan_json", "status", "voiceover"}
     cols = [k for k in fields if k in allowed]
     if not cols:
         return

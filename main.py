@@ -66,6 +66,7 @@ Telegram бот — точка входу.
 
 import asyncio
 import html
+import json
 import logging
 import math
 import os
@@ -1625,44 +1626,41 @@ async def cmd_montage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎞 Монтаж #{sid}\n\n"
         f"1) Відкрий папку й завантаж кліпи:\n{url}\n\n"
         "2) Надішли сюди голосове (або текст): що це за відео, у якому порядку, "
-        "що підкреслити, яка мова, чи лишати звук кліпів.\n\n"
+        "що підкреслити, яка мова, чи лишати звук кліпів.\n"
+        "🎙 Озвучку можна начитати тут же: скажи «а тепер озвуч оцим» і читай текст — виріжу "
+        "саме цей шматок і підставлю у відео.\n\n"
         "3) Натисни кнопку нижче. Без інструкції — «Автомонтаж».",
         reply_markup=_montage_buttons(sid, with_instruction=False),
         disable_web_page_preview=True,
     )
 
 
-async def _transcribe_voice(path: str) -> str:
-    from openai import OpenAI
-
-    def run():
-        with open(path, "rb") as f:
-            return OpenAI(api_key=OPENAI_API_KEY).audio.transcriptions.create(model="whisper-1", file=f).text
-    return await asyncio.to_thread(run)
-
-
-async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
+                                    new_voice: bool = False) -> None:
     """Зберігає інструкцію: у фазі збору — дописує, у фазі «Правка» — одразу перемонтовує."""
     sess = db.get_active_montage_session(update.effective_chat.id)
-    if not sess or not text:
+    if not sess or not (text or new_voice):
         return
     if sess["status"] == "editing":
         db.update_montage_session(sess["id"], status="rendering")
-        await _run_montage(update.effective_chat.id, context, sess, edit=text)
+        await _run_montage(update.effective_chat.id, context, db.get_montage_session(sess["id"]),
+                           edit=text or "Підлаштуй монтаж під нову озвучку.")
         return
     if sess["status"] != "waiting":
         return
     full = ((sess["instruction"] or "") + "\n" + text).strip()
     db.update_montage_session(sess["id"], instruction=full)
+    shown = f"📝 Інструкція:\n«{full[:900]}»" if full else "📝 Інструкції немає — змонтую під озвучку."
     await update.message.reply_text(
-        f"📝 Інструкція:\n«{full[:900]}»\n\nМожеш дописати ще (голосом чи текстом) або запускати.",
-        reply_markup=_montage_buttons(sess["id"], with_instruction=True),
+        f"{shown}\n\nМожеш дописати ще (голосом чи текстом) або запускати.",
+        reply_markup=_montage_buttons(sess["id"], with_instruction=bool(full)),
     )
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
+    from pipeline.montage import voice as montage_voice
     sess = db.get_active_montage_session(update.effective_chat.id)
     if not sess or sess["status"] not in ("waiting", "editing"):
         return
@@ -1671,22 +1669,44 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     note = await update.message.reply_text("🎙 Розпізнаю голосове...")
     path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_voice.ogg")
+    piece = path.replace("_voice.ogg", "_vo.ogg")
     try:
         tg_file = await media.get_file()
         await tg_file.download_to_drive(path)
-        text = (await _transcribe_voice(path)).strip()
+        text, words = await asyncio.to_thread(montage_voice.transcribe, path)
+        if not text:
+            await note.edit_text("🤷 Нічого не розібрав у голосовому — спробуй ще раз.")
+            return
+        parts = {"ranges": [], "instruction": text, "remove": False}
+        if words:
+            parts = await asyncio.to_thread(montage_voice.split, words, sess["instruction"] or "")
+        if parts["remove"]:
+            db.update_montage_session(sess["id"], voiceover=None)
+        if parts["ranges"]:
+            duration, phrases = await asyncio.to_thread(montage_voice.cut, path, words, parts["ranges"], piece)
+            spoken = " ".join(p["text"] for p in phrases)
+            # вирізаний шматок повертаємо в чат: його можна переслухати, а
+            # Telegram file_id заодно служить сховищем (переживає редеплой)
+            with open(piece, "rb") as fh:
+                sent = await update.message.reply_voice(
+                    fh, caption=f"✂️ Це піде озвучкою ({duration:.0f} с): «{spoken[:800]}»")
+            media_out = sent.voice or sent.audio
+            db.update_montage_session(sess["id"], voiceover=json.dumps(
+                {"file_id": media_out.file_id, "duration": round(duration, 2), "phrases": phrases},
+                ensure_ascii=False))
     except Exception as e:
-        logger.exception("Montage: голосове не розпізнано")
-        await note.edit_text(f"❌ Не вдалось розпізнати голосове: {str(e)[:200]}")
+        logger.exception("Montage: голосове не оброблено")
+        await note.edit_text(f"❌ Не вдалось обробити голосове: {str(e)[:200]}")
         return
     finally:
-        if os.path.exists(path):
-            os.remove(path)
+        for p in (path, piece):
+            if os.path.exists(p):
+                os.remove(p)
     await note.delete()
-    if not text:
-        await update.message.reply_text("🤷 Нічого не розібрав у голосовому — спробуй ще раз.")
-        return
-    await _montage_take_instruction(update, context, text)
+    instruction = parts["instruction"]
+    if parts["remove"] and not instruction:
+        instruction = "Прибери озвучку."
+    await _montage_take_instruction(update, context, instruction, new_voice=bool(parts["ranges"]))
 
 
 async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1737,6 +1757,7 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
     def progress(text: str):
         asyncio.run_coroutine_threadsafe(status_msg.edit_text(text), loop)
 
+    paths_extra = []
     paths, out = [], os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_montage.mp4")
     try:
         files = await asyncio.to_thread(list_folder_videos, sess["folder_id"])
@@ -1753,7 +1774,12 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
 
         prev = _json.loads(sess["plan_json"]) if (edit and sess.get("plan_json")) else None
         instruction = edit if edit else (sess["instruction"] or "")
-        path, plan, total = await asyncio.to_thread(build_montage, paths, instruction, out, prev, progress)
+        voice = _json.loads(sess["voiceover"]) if sess.get("voiceover") else None
+        if voice:
+            voice["path"] = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_vo.ogg")
+            paths_extra.append(voice["path"])
+            await (await context.bot.get_file(voice["file_id"])).download_to_drive(voice["path"])
+        path, plan, total = await asyncio.to_thread(build_montage, paths, instruction, out, prev, progress, voice)
         db.update_montage_session(sid, status="done", plan_json=_json.dumps(plan, ensure_ascii=False))
 
         if os.path.getsize(path) / 1048576 > 48:   # ліміт Telegram Bot API — 50 МБ
@@ -1764,7 +1790,8 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
                                         "-preset", "veryfast", "-b:v", f"{kbps}k", "-c:a", "copy", small], check=True))
             path = small
         caption = (f"🎞 Готово: {total:.0f} с, сцен: {len(plan['scenes'])}, мова: {plan['language']}, "
-                   f"{'зі звуком кліпів' if plan['keep_audio'] else 'без звуку (озвучиш окремо)'}.")
+                   + ("з твоєю озвучкою." if voice else
+                      "зі звуком кліпів." if plan["keep_audio"] else "без звуку (озвучиш окремо)."))
         with open(path, "rb") as fh:
             await context.bot.send_video(
                 chat_id, fh, caption=caption, supports_streaming=True, width=1080, height=1920,
@@ -1784,7 +1811,7 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
             reply_markup=_montage_buttons(sid, with_instruction=bool(sess.get("instruction"))),
         )
     finally:
-        for p in paths + [out, out.replace(".mp4", "_s.mp4")]:
+        for p in paths + paths_extra + [out, out.replace(".mp4", "_s.mp4")]:
             if os.path.exists(p):
                 os.remove(p)
 

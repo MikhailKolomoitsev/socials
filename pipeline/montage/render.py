@@ -207,7 +207,14 @@ def _rainbow_bar() -> str:
     return path
 
 
-def assemble(segments: list, transitions: list, keep_audio: bool, out_path: str) -> float:
+def probe_duration(path: str) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True, check=True)
+    return float(r.stdout.strip())
+
+
+def assemble(segments: list, transitions: list, keep_audio: bool, out_path: str,
+             voice_path: str = None) -> float:
     """
     segments: шляхи проміжних mp4 (1080×1920, 30fps); transitions[i] — тип
     переходу МІЖ segments[i-1] і segments[i] (для i=0 ігнорується).
@@ -246,6 +253,12 @@ def assemble(segments: list, transitions: list, keep_audio: bool, out_path: str)
         ad.append(d)
 
     total = length
+    if voice_path:
+        # озвучка не має обрізатись: якщо відео коротше — тримаємо останній кадр
+        total = max(length, probe_duration(voice_path) + 0.4)
+        if total > length:
+            parts.append(f"[{cur}]tpad=stop_mode=clone:stop_duration={total - length:.2f}[held]")
+            cur = "held"
     # зерно + віньєтка; прогрес-бар: веселкова смужка + «шторка», що від'їжджає вправо
     parts.append(f"[{cur}]noise=alls=5:allf=t,vignette=PI/6[g]")
     parts.append(f"[{bar_idx}:v]format=rgba[bar]")
@@ -261,7 +274,19 @@ def assemble(segments: list, transitions: list, keep_audio: bool, out_path: str)
         for i in range(1, len(segments)):
             parts.append(f"[{acur}][a{i}]acrossfade=d={ad[i - 1]:.2f}:c1=tri:c2=tri[ax{i}]")
             acur = f"ax{i}"
+        if voice_path:                       # звук кліпів тихо під озвучкою
+            n_in = cmd.count("-i")
+            cmd += ["-i", voice_path]
+            parts.append(f"[{acur}]volume=0.2[bg];[{n_in}:a]aresample=48000,apad[vo];"
+                         "[bg]apad[bgp];[vo][bgp]amix=inputs=2:duration=first:normalize=0[mix]")
+            acur = "mix"
         maps += ["-map", f"[{acur}]"]
+        audio_enc = ["-c:a", "aac", "-b:a", "160k"]
+    elif voice_path:
+        n_in = cmd.count("-i")
+        cmd += ["-i", voice_path]
+        parts.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,apad[vo]")
+        maps += ["-map", "[vo]"]
         audio_enc = ["-c:a", "aac", "-b:a", "160k"]
     else:
         cmd += ["-f", "lavfi", "-t", f"{total + 1:.2f}", "-i", "anullsrc=r=48000:cl=stereo"]

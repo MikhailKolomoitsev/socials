@@ -1690,6 +1690,8 @@ def _montage_buttons(sid: int, with_instruction: bool) -> InlineKeyboardMarkup:
     if with_instruction:
         rows.append([InlineKeyboardButton("✅ Монтуй за цією інструкцією", callback_data=f"montage_go:{sid}:inst")])
     rows.append([InlineKeyboardButton("🪄 Автомонтаж (без інструкції)", callback_data=f"montage_go:{sid}:auto")])
+    if with_instruction:
+        rows.append([InlineKeyboardButton("✏️ Змінити інструкцію", callback_data=f"montage_reinst:{sid}")])
     rows.append([InlineKeyboardButton("🎙 Додати озвучку", callback_data=f"montage_vo:{sid}")])
     rows.append([InlineKeyboardButton("✖️ Скасувати", callback_data=f"montage_close:{sid}")])
     return InlineKeyboardMarkup(rows)
@@ -1837,6 +1839,16 @@ async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_
         return
     if sess["status"] == "rendering":
         await q.answer("Монтаж уже триває…")
+        return
+    if action == "montage_reinst":
+        # стара інструкція стирається: наступне голосове/текст стає новою (а не дописується)
+        db.update_montage_session(sid, instruction="", status="waiting")
+        await q.answer("Стерто")
+        await q.edit_message_reply_markup(reply_markup=None)
+        await q.message.reply_text(
+            "✏️ Стару інструкцію прибрав. Надішли нову — голосом чи текстом.",
+            reply_markup=_montage_buttons(sid, with_instruction=False),
+        )
         return
     if action == "montage_vo":
         # наступне голосове — озвучка цілком; voicing_done = після монтажу одразу перемонтувати

@@ -71,9 +71,9 @@ def _fit_chain(w: int, h: int, mode: str, dur: float, label_in: str, label_out: 
 
 
 def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
-                 length: float = None, y: int = None) -> str:
+                 length: float = None, y=None) -> str:
     """Плашка виїжджає зліва (ease-out) і гасне наприкінці сцени (або через length с)."""
-    y = H - 560 if y is None else y
+    y = "H-h-110" if y is None else y          # внизу екрана, під субтитрами (вони на ~y=1420)
     if length:
         out_st = min(at + length, dur) - 0.35
         fade = f"fade=t=in:st={at:.2f}:d=0.25:alpha=1,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1"
@@ -83,26 +83,36 @@ def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
             f"[{vin}][pl]overlay=x='16-(w+16)*pow(1-clip((t-{at:.2f})/0.5,0,1),3)':y={y}:format=auto[{vout}]")
 
 
-def burn_subs(path: str) -> None:
-    """Субтитри з мови у вже зібраному ролику (тими ж темами, що й у звичайних відео)."""
-    from config import SUB_THEMES_ENABLED
+def enhance_speech(path: str, subs: bool = True, illustrate: bool = True) -> None:
+    """Для роликів із мовою: розпізнає її в готовому відео, додає анімовані
+    ілюстрації-вставки на ключові думки (як у звичайному пайплайні) і субтитри."""
+    from config import SUB_THEMES_ENABLED, BROLL_ENABLED
     from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass, pick_sub_themes
+    from pipeline.ffmpeg_processor import burn_subtitles
+    from pipeline import broll as broll_mod
+
     words, segments, _ = transcribe_words(path)
     if not words and not segments:
         return
+    dur = probe(path)["duration"]
+    items = None
+    if illustrate and BROLL_ENABLED and words:
+        try:
+            items = broll_mod.build_broll(words, dur, max_n=min(6, 2 + int(dur // 30)), window_end=max(30.0, dur - 4))
+        except Exception as e:
+            logger.warning(f"Ілюстрації не вдалось зробити: {e}")
     theme = pick_sub_themes(("tiktok",))["tiktok"] if SUB_THEMES_ENABLED else None
-    ass = save_ass(build_ass_for_style(words, segments, "tiktok", theme))
-    fonts = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "fonts")
-    esc = lambda p: p.replace("\\", "/").replace(":", "\\:")
-    out = _tmp("mp4")
+    ass = save_ass(build_ass_for_style(words if subs else [], segments if subs else [], "tiktok", theme))
+    out = None
     try:
-        _run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-vf",
-              f"subtitles={esc(ass)}:fontsdir={esc(fonts)}", "-c:v", "libx264", "-preset", "veryfast",
-              "-crf", "20", "-c:a", "copy", "-movflags", "+faststart", out], "subs")
+        if not subs and not items:
+            return
+        out = burn_subtitles(path, ass, broll=items)
         os.replace(out, path)
     finally:
+        broll_mod.cleanup_broll(items)
         for p in (ass, out):
-            if os.path.exists(p):
+            if p and os.path.exists(p):
                 os.remove(p)
 
 

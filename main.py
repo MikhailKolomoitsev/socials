@@ -1737,6 +1737,7 @@ async def _montage_take_instruction(update: Update, context: ContextTypes.DEFAUL
         sess["status"] = "editing" if sess["status"] == "voicing_done" else "waiting"
         db.update_montage_session(sess["id"], status=sess["status"])
     if sess["status"] == "editing":
+        await update.message.reply_text(f"✏️ Правка: «{(text or 'підлаштувати під нову озвучку')[:700]}»\nПеремонтовую…")
         db.update_montage_session(sess["id"], status="rendering")
         _start_montage(update.effective_chat.id, context, db.get_montage_session(sess["id"]),
                        edit=text or "Підлаштуй монтаж під нову озвучку.")

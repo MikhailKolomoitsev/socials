@@ -128,11 +128,11 @@ def _norm(word: str) -> str:
     return re.sub(r"[^\w]", "", word.lower())
 
 
-def _timed_head(word_tuples: list) -> str:
+def _timed_head(word_tuples: list, max_s: float = 35) -> str:
     """Перші ~35 с транскрипту рядками по ~3 с: [0:07] текст…"""
     lines, bucket, bucket_start = [], [], None
     for word, start, _end in word_tuples:
-        if start > 35:
+        if start > max_s:
             break
         if bucket_start is None:
             bucket_start = start
@@ -160,11 +160,14 @@ def _locate(phrase: str, word_tuples: list):
     return None
 
 
-def _plan_inserts(word_tuples: list, duration: float) -> list:
-    """Повертає до BROLL_MAX dict {"start", "prompt", "phrase"} без накладань."""
+def _plan_inserts(word_tuples: list, duration: float, max_n: int = None, window_end: float = None) -> list:
+    """Повертає до BROLL_MAX dict {"start", "prompt", "phrase"} без накладань.
+    max_n/window_end — для довгих відео (монтаж): більше вставок і ширше вікно."""
     if not OPENAI_API_KEY or not word_tuples:
         return []
-    head = _timed_head(word_tuples)
+    max_n = max_n or BROLL_MAX
+    window_end = window_end or WINDOW_END
+    head = _timed_head(word_tuples, max_s=max(35, window_end + 5))
     if not head:
         return []
 
@@ -174,10 +177,11 @@ def _plan_inserts(word_tuples: list, duration: float) -> list:
         model="gpt-4o",
         messages=[
             {"role": "system", "content": _PLAN_SYSTEM},
-            {"role": "user", "content": f"Транскрипція з таймкодами:\n\n{head}"},
+            {"role": "user", "content": (f"Потрібно {max_n} вставок, рівномірно по відео.\n\n" if max_n > BROLL_MAX else "")
+                                        + f"Транскрипція з таймкодами:\n\n{head}"},
         ],
         temperature=0.7,
-        max_tokens=500,
+        max_tokens=900,
         response_format={"type": "json_object"},
     )
     data = json.loads(resp.choices[0].message.content)
@@ -194,14 +198,14 @@ def _plan_inserts(word_tuples: list, duration: float) -> list:
     inserts.sort(key=lambda x: x["start"])
     chosen = []
     for ins in inserts:
-        if not (WINDOW_START <= ins["start"] <= WINDOW_END):
+        if not (WINDOW_START <= ins["start"] <= window_end):
             continue
         if ins["start"] + BROLL_DURATION > duration - END_MARGIN:
             continue
         if chosen and ins["start"] - chosen[-1]["start"] < MIN_START_GAP:
             continue
         chosen.append(ins)
-    return chosen[:BROLL_MAX]
+    return chosen[:max_n]
 
 
 def _render_clip(image_path: str, out_path: str) -> None:
@@ -240,7 +244,7 @@ def _make_one(ins: dict, out_dir: str, index: int) -> dict:
     return {"path": clip_path, "start": ins["start"], "duration": BROLL_DURATION, "dir": out_dir}
 
 
-def build_broll(word_tuples: list, duration: float):
+def build_broll(word_tuples: list, duration: float, max_n: int = None, window_end: float = None):
     """
     Повертає список dict для ffmpeg_processor.burn_subtitles(broll=...):
       [{"path": ".../b0.mp4", "start": 5.2, "duration": 1.8, "dir": ...}, ...]
@@ -248,7 +252,7 @@ def build_broll(word_tuples: list, duration: float):
     """
     out_dir = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_broll")
     try:
-        plan = _plan_inserts(word_tuples, duration)
+        plan = _plan_inserts(word_tuples, duration, max_n, window_end)
         if not plan:
             return None
         os.makedirs(out_dir, exist_ok=True)

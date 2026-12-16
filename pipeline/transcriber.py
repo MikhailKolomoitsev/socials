@@ -291,6 +291,33 @@ def _pick_highlight_word(words: list) -> str | None:
     return max(candidates, key=lambda w: len(_strip_punct(w)))
 
 
+# Ключові слова виділяються КОЖНЕ по-різному: свій шрифт, масштаб і колір —
+# щоб головні фрази «жили», а не були одним шрифтом на все відео.
+# (шрифт, масштаб %, чи допустимі в тексті з малих літер)
+_EMPH_FONTS = [
+    (None, 135, True),                 # базовий шрифт теми, лише більший
+    ("Russo One", 122, True),
+    ("Pacifico", 128, True),
+    ("Rubik Mono One", 80, True),
+]
+_emph_last = {"i": -1}
+
+
+def _pick_emph(style: dict, lowercase_ok: bool = True) -> tuple:
+    """(тег шрифту або "", масштаб, колір) — різні для сусідніх ключових слів."""
+    pool = [i for i, f in enumerate(_EMPH_FONTS) if lowercase_ok or f[0] != "Pacifico"]
+    pool = [i for i in pool if i != _emph_last["i"]] or pool
+    i = random.choice(pool)
+    _emph_last["i"] = i
+    fn, scale, _ = _EMPH_FONTS[i]
+    color = random.choice([style["key_color"]] + _ACCENTS)
+    return (f"\\fn{fn}" if fn else ""), scale, color
+
+
+def _emph_reset(style: dict) -> str:
+    return f"\\fn{style['font_name']}"
+
+
 def _render_chunk_text(words: list, style: dict, base_color: str = None) -> str:
     """
     Формує ASS-текст чанка:
@@ -310,10 +337,10 @@ def _render_chunk_text(words: list, style: dict, base_color: str = None) -> str:
     used = False
     for w in words:
         if highlight is not None and not used and w == highlight:
-            scale = style["key_scale"]
+            fn, scale, kcolor = _pick_emph(style)
             parts.append(
-                f"{{\\c{style['key_color']}\\fscx{scale}\\fscy{scale}}}{w}"
-                f"{{\\c{base}\\fscx100\\fscy100}}"
+                f"{{\\c{kcolor}\\fscx{scale}\\fscy{scale}{fn}}}{w}"
+                f"{{\\c{base}\\fscx100\\fscy100{_emph_reset(style)}}}"
             )
             used = True
         else:
@@ -400,8 +427,10 @@ def _render_themed_chunk(theme: str, words: list, style: dict, color: str, accen
         parts, used = [], False
         for w in texts:
             if highlight is not None and not used and w == highlight:
-                parts.append(f"{{\\1c&H101010&\\3c{accent}\\bord12\\shad0}}{w}"
-                             f"{{\\1c&HFFFFFF&\\3c&H000000&\\bord{style['outline']}\\shad{style['shadow']}}}")
+                fn, sc, _c = _pick_emph(style)
+                parts.append(f"{{\\1c&H101010&\\3c{accent}\\bord12\\shad0\\fscx{sc}\\fscy{sc}{fn}}}{w}"
+                             f"{{\\1c&HFFFFFF&\\3c&H000000&\\bord{style['outline']}\\shad{style['shadow']}"
+                             f"\\fscx100\\fscy100{_emph_reset(style)}}}")
                 used = True
             else:
                 parts.append(w)
@@ -422,7 +451,9 @@ def _render_themed_chunk(theme: str, words: list, style: dict, color: str, accen
         parts, used = [], False
         for w in up:
             if highlight is not None and not used and w == highlight:
-                parts.append(f"{{\\1c{accent}\\u1}}{w}{{\\1c{color}\\u0}}")
+                fn, sc, _c = _pick_emph(style, lowercase_ok=False)
+                parts.append(f"{{\\1c{accent}\\u1\\fscx{sc}\\fscy{sc}{fn}}}{w}"
+                             f"{{\\1c{color}\\u0\\fscx100\\fscy100{_emph_reset(style)}}}")
                 used = True
             else:
                 parts.append(w)
@@ -435,7 +466,9 @@ def _render_themed_chunk(theme: str, words: list, style: dict, color: str, accen
         parts, used = [], False
         for w in up:
             if highlight is not None and not used and w == highlight:
-                parts.append(f"{{\\u1\\1c{accent}}}{w}{{\\u0\\1c&HFFFFFF&}}")
+                fn, sc, _c = _pick_emph(style, lowercase_ok=False)
+                parts.append(f"{{\\u1\\1c{accent}\\fscx{sc}\\fscy{sc}{fn}}}{w}"
+                             f"{{\\u0\\1c&HFFFFFF&\\fscx100\\fscy100{_emph_reset(style)}}}")
                 used = True
             else:
                 parts.append(w)

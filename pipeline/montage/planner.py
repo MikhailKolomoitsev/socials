@@ -30,6 +30,7 @@ SYSTEM = """\
  "keep_audio": false,                 // true ЛИШЕ якщо автор просить залишити звук/мову з кліпів
  "keep_original": false,              // true, якщо автор просить ЗБЕРЕГТИ оригінальне відео (його тривалість і звук) і лише додати підписи/анімації/переходи
  "subtitles": false,                  // true, якщо автор просить субтитри (текст сказаного з відео)
+ "illustrations": true,               // анімовані картинки-вставки на ключові думки мовлення; false лише якщо автор просить без них
  "scenes": [ ... ]
 }
 
@@ -47,6 +48,8 @@ SYSTEM = """\
 - Кожна сцена 8–16 с (duration). plate — ключова теза саме цього шматка, що передає ідею з інструкції
   (до 6 слів, мовою language, приблизно в кожній другій–третій сцені, решта null). Переходи різні.
 - Жодних title/outro/ai/waves/note, якщо автор їх не просив. subtitles=true, якщо просять субтитри.
+- Опис змісту в інструкції («ми ведемо…», «це відео про…») — це ІДЕЯ, яку треба передати плашками-тезами,
+  ілюстраціями й субтитрами, а не текст для озвучки. Плашки — короткі тези з цієї ідеї, по порядку розповіді.
 
 Правила:
 - Якщо автор називає тривалість («1,5–2 хвилини», «збережи тривалість») — слідуй їй, а обмеження 25–50 с нижче НЕ діють; clip-сцена може тривати до 20 с.
@@ -165,7 +168,8 @@ def normalize(plan: dict, clips: list) -> dict:
             scenes.append({"type": "clip", "clip": c["idx"], "start": 0.0,
                            "duration": round(min(3.5, c["info"]["duration"]), 2), "plate": None, "transition": "fade"})
     return {"language": plan.get("language", "uk"), "keep_audio": bool(plan.get("keep_audio", False)),
-            "subtitles": bool(plan.get("subtitles", False)), "scenes": scenes}
+            "subtitles": bool(plan.get("subtitles", False)),
+            "illustrations": plan.get("illustrations", True) is not False, "scenes": scenes}
 
 
 def _normalize_full(plan: dict, clips: list) -> dict:
@@ -197,4 +201,5 @@ def _normalize_full(plan: dict, clips: list) -> dict:
                            "duration": round(b - start, 2), "plate": plate, "transition": tr,
                            "plate_at": round(ov + 0.6, 2), "plate_len": 4.0})
     return {"language": plan.get("language", "uk"), "keep_audio": True, "keep_original": True,
-            "subtitles": bool(plan.get("subtitles", False)), "scenes": scenes}
+            "subtitles": bool(plan.get("subtitles", False)),
+            "illustrations": plan.get("illustrations", True) is not False, "scenes": scenes}

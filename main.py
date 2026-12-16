@@ -1809,7 +1809,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for p in (path, piece):
             if os.path.exists(p):
                 os.remove(p)
-    await note.delete()
+    try:
+        await note.delete()
+    except Exception as e:           # збій мережі до Telegram не має губити розпізнану інструкцію
+        logger.warning(f"Не вдалось прибрати службове повідомлення: {e}")
     instruction = parts["instruction"]
     if parts["remove"] and not instruction:
         instruction = "Прибери озвучку."
@@ -2961,6 +2964,16 @@ async def _process_drive_file(
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+async def _on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    """Мережеві збої Telegram — одним рядком (без простирадла трейсбеку); решта — з трейсом."""
+    from telegram.error import NetworkError, TimedOut
+    err = context.error
+    if isinstance(err, (TimedOut, NetworkError)):
+        logger.warning(f"Telegram недоступний: {err}")
+        return
+    logger.error("Необроблена помилка в хендлері", exc_info=err)
+
+
 async def _post_init(app: Application):
     """
     Реєструє команди в Telegram (з'являються в меню "/" при наборі) —
@@ -3005,7 +3018,12 @@ def main():
     start_webapp()
     logger.info("Веб-сервер (/terms, /privacy) запущено в фоні.")
 
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init).build()
+    # за замовчуванням PTB чекає з'єднання лише 5 с — на Railway Telegram іноді відповідає довше
+    # (ConnectTimeout) і хендлер падав посеред роботи.
+    app = (Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init)
+           .connect_timeout(30).read_timeout(30).write_timeout(60).pool_timeout(30)
+           .get_updates_connect_timeout(30).get_updates_read_timeout(40).build())
+    app.add_error_handler(_on_error)
 
     app.add_handler(CallbackQueryHandler(handle_cancel_job_callback, pattern=r"^cancel_job:"))
     app.add_handler(CommandHandler("start", cmd_start))

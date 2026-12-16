@@ -1004,6 +1004,17 @@ def get_active_montage_session(chat_id: int) -> Optional[dict]:
         return dict(row) if row else None
 
 
+def reset_stuck_montages() -> list:
+    """Після рестарту/редеплою монтаж, що «рендерився», вже мертвий: знімаємо статус
+    rendering (інакше кнопки вічно відповідають «Монтаж уже триває…»)."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM montage_sessions WHERE status='rendering'")]
+        for r in rows:
+            conn.execute("UPDATE montage_sessions SET status=? WHERE id=?",
+                         ("done" if r.get("plan_json") else "waiting", r["id"]))
+    return rows
+
+
 def update_montage_session(session_id: int, **fields) -> None:
     allowed = {"instruction", "plan_json", "status", "voiceover"}
     cols = [k for k in fields if k in allowed]

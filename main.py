@@ -3004,6 +3004,17 @@ async def _post_init(app: Application):
         BotCommand("cleanup_old", f"Видалити відео старіші за {CLEANUP_MIN_AGE_DAYS} днів (з S3 і бази, з підтвердженням)"),
         BotCommand("cleanup_published", "Видалити файли відео, вже опублікованих в Reels (з підтвердженням)"),
     ])
+    # монтаж, перерваний рестартом (редеплой), не лишається «вічно в процесі»
+    try:
+        for s in db.reset_stuck_montages():
+            await app.bot.send_message(
+                s["chat_id"],
+                "⚠️ Бот перезапустився (оновлення) посеред монтажу — його перервало. Кліпи в папці лишились, "
+                "інструкція збережена. Натисни кнопку ще раз.",
+                reply_markup=_montage_buttons(s["id"], with_instruction=bool(s["instruction"])),
+            )
+    except Exception as e:
+        logger.warning(f"Не вдалось скинути перервані монтажі: {e}")
 
 
 def main():

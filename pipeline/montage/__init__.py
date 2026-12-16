@@ -69,6 +69,9 @@ def build_montage(clip_paths: list, instruction: str, out_path: str, prev_plan: 
     plan = planner.plan_montage(clips, instruction, prev_plan, voice)
     by_idx = {c["idx"]: c for c in clips}
     keep = plan["keep_audio"]
+    if plan.get("subtitles"):
+        for s in plan["scenes"]:
+            s["plate_y"] = 330        # субтитри внизу — плашки зверху
     scenes = plan["scenes"]
     if voice:
         _fit_to_voice(scenes, by_idx, voice["duration"] + 0.5)
@@ -105,6 +108,12 @@ def build_montage(clip_paths: list, instruction: str, out_path: str, prev_plan: 
             raise RuntimeError("Жодну сцену не вдалось відрендерити")
         progress("🎬 Збираю фінал із переходами...")
         total = render.assemble(segments, transitions, keep, out_path, voice["path"] if voice else None)
+        if plan.get("subtitles") and (keep or voice):
+            progress("💬 Роблю субтитри...")
+            try:
+                render.burn_subs(out_path)
+            except Exception as e:
+                logger.warning(f"Субтитри не вдалось накласти: {e}")
         return out_path, plan, total
     finally:
         pool.shutdown(wait=False)

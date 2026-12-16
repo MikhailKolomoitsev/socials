@@ -28,6 +28,8 @@ SYSTEM = """\
 {
  "language": "uk" або "ru",          // мова всіх підписів (з інструкції; за замовчуванням uk)
  "keep_audio": false,                 // true ЛИШЕ якщо автор просить залишити звук/мову з кліпів
+ "keep_original": false,              // true, якщо автор просить ЗБЕРЕГТИ оригінальне відео (його тривалість і звук) і лише додати підписи/анімації/переходи
+ "subtitles": false,                  // true, якщо автор просить субтитри (текст сказаного з відео)
  "scenes": [ ... ]
 }
 
@@ -40,7 +42,14 @@ SYSTEM = """\
 - "ai":    {"type":"ai","prompt":"English scene prompt for an image generator, no text, no faces","duration":2.2,"plate":null,"transition":"..."} — згенерована ілюстрація (не більше 2 на ролик, лише коли справді допомагає темі)
 - "outro": {"type":"outro","text":"Хочеш спробувати? Пиши","handle":"@нік","duration":3.2,"transition":"fade"} — фінал; handle бери ЛИШЕ з інструкції, інакше порожній
 
+РЕЖИМ keep_original (довге відео з мовою автора — не скорочуй його!):
+- keep_audio=true; scenes — ТІЛЬКИ "clip", по порядку кліпів, що разом покривають кожен кліп ПОВНІСТЮ (без пропусків, start ігноруй).
+- Кожна сцена 8–16 с (duration). plate — ключова теза саме цього шматка, що передає ідею з інструкції
+  (до 6 слів, мовою language, приблизно в кожній другій–третій сцені, решта null). Переходи різні.
+- Жодних title/outro/ai/waves/note, якщо автор їх не просив. subtitles=true, якщо просять субтитри.
+
 Правила:
+- Якщо автор називає тривалість («1,5–2 хвилини», «збережи тривалість») — слідуй їй, а обмеження 25–50 с нижче НЕ діють; clip-сцена може тривати до 20 с.
 - Використай усі кліпи (або свідомо пропусти слабкі). start+duration не більше тривалості кліпу.
 - Тривалість сцен clip: 1.8–4.5 с; загалом 25–50 с, якщо автор не просить інакше.
 - Плашки (plate) — рідко: не більше однієї на дві сцени; kicker — «НН · РУБРИКА» (нумерація 01, 02…) або порожній; text — коротка теза до 6 слів. Автор може попросити без підписів — тоді plate скрізь null.
@@ -103,6 +112,8 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: d
 
 def normalize(plan: dict, clips: list) -> dict:
     """Перевіряє/виправляє план: існуючі кліпи, межі, тривалості, ліміти."""
+    if plan.get("keep_original"):
+        return _normalize_full(plan, clips)
     by_idx = {c["idx"]: c for c in clips}
     scenes, ai_count = [], 0
 
@@ -118,7 +129,7 @@ def normalize(plan: dict, clips: list) -> dict:
                 if not c:
                     continue
                 avail = c["info"]["duration"]
-                dur = max(1.4, min(float(s.get("duration", 3)), 6.0, avail))
+                dur = max(1.4, min(float(s.get("duration", 3)), 20.0, avail))
                 start = max(0.0, min(float(s.get("start", 0)), max(0.0, avail - dur)))
                 scenes.append({"type": "clip", "clip": c["idx"], "start": round(start, 2), "duration": round(dur, 2),
                                "plate": plate_of(s), "transition": s.get("transition", "fade")})
@@ -154,4 +165,36 @@ def normalize(plan: dict, clips: list) -> dict:
             scenes.append({"type": "clip", "clip": c["idx"], "start": 0.0,
                            "duration": round(min(3.5, c["info"]["duration"]), 2), "plate": None, "transition": "fade"})
     return {"language": plan.get("language", "uk"), "keep_audio": bool(plan.get("keep_audio", False)),
-            "scenes": scenes}
+            "subtitles": bool(plan.get("subtitles", False)), "scenes": scenes}
+
+
+def _normalize_full(plan: dict, clips: list) -> dict:
+    """Режим «зберегти оригінал»: сцени покривають кліпи повністю й без пропусків.
+    Кожна наступна сцена починається на тривалість переходу РАНІШЕ, тож у місці
+    переходу в обох сценах той самий шматок відео/звуку, і після xfade/acrossfade
+    таймлайн лишається безперервним, без втрат слів."""
+    from pipeline.montage.render import TRANSITIONS
+    order = ["zoom", "flash", "slide", "circle", "wipe", "fade"]
+    hints = {}
+    for s in plan.get("scenes", []):
+        if s.get("type") == "clip":
+            hints.setdefault(s.get("clip"), []).append(s)
+    scenes, n_tr = [], 0
+    for c in clips:
+        length = c["info"]["duration"]
+        h = hints.get(c["idx"], [])
+        n = len(h) if h and length / len(h) <= 20 else max(1, round(length / 12))
+        n = min(n, max(1, int(length // 5)))
+        for j in range(n):
+            src = h[j] if j < len(h) else {}
+            tr = src.get("transition") if src.get("transition") in TRANSITIONS else order[n_tr % len(order)]
+            n_tr += 1
+            ov = TRANSITIONS[tr][1] if (j > 0) else 0.0
+            a, b = length * j / n, length * (j + 1) / n
+            start = max(0.0, a - ov)
+            plate = src.get("plate") if isinstance(src.get("plate"), dict) and src["plate"].get("text") else None
+            scenes.append({"type": "clip", "clip": c["idx"], "start": round(start, 2),
+                           "duration": round(b - start, 2), "plate": plate, "transition": tr,
+                           "plate_at": round(ov + 0.6, 2), "plate_len": 4.0})
+    return {"language": plan.get("language", "uk"), "keep_audio": True, "keep_original": True,
+            "subtitles": bool(plan.get("subtitles", False)), "scenes": scenes}

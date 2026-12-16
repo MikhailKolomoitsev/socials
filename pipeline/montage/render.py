@@ -70,11 +70,40 @@ def _fit_chain(w: int, h: int, mode: str, dur: float, label_in: str, label_out: 
             f"{zoom},fps={FPS},format=yuv420p[{label_out}]")
 
 
-def _plate_chain(vin: str, idx: int, dur: float, vout: str) -> str:
-    """Плашка виїжджає зліва (ease-out) і гасне наприкінці сцени."""
-    out_st = max(0.5, dur - 0.35)
-    return (f"[{idx}:v]format=rgba,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1[pl];"
-            f"[{vin}][pl]overlay=x='16-(w+16)*pow(1-clip((t-0.3)/0.5,0,1),3)':y={H - 560}:format=auto[{vout}]")
+def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
+                 length: float = None, y: int = None) -> str:
+    """Плашка виїжджає зліва (ease-out) і гасне наприкінці сцени (або через length с)."""
+    y = H - 560 if y is None else y
+    if length:
+        out_st = min(at + length, dur) - 0.35
+        fade = f"fade=t=in:st={at:.2f}:d=0.25:alpha=1,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1"
+    else:
+        fade = f"fade=t=out:st={max(0.5, dur - 0.35):.2f}:d=0.3:alpha=1"
+    return (f"[{idx}:v]format=rgba,{fade}[pl];"
+            f"[{vin}][pl]overlay=x='16-(w+16)*pow(1-clip((t-{at:.2f})/0.5,0,1),3)':y={y}:format=auto[{vout}]")
+
+
+def burn_subs(path: str) -> None:
+    """Субтитри з мови у вже зібраному ролику (тими ж темами, що й у звичайних відео)."""
+    from config import SUB_THEMES_ENABLED
+    from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass, pick_sub_themes
+    words, segments, _ = transcribe_words(path)
+    if not words and not segments:
+        return
+    theme = pick_sub_themes(("tiktok",))["tiktok"] if SUB_THEMES_ENABLED else None
+    ass = save_ass(build_ass_for_style(words, segments, "tiktok", theme))
+    fonts = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "fonts")
+    esc = lambda p: p.replace("\\", "/").replace(":", "\\:")
+    out = _tmp("mp4")
+    try:
+        _run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-vf",
+              f"subtitles={esc(ass)}:fontsdir={esc(fonts)}", "-c:v", "libx264", "-preset", "veryfast",
+              "-crf", "20", "-c:a", "copy", "-movflags", "+faststart", out], "subs")
+        os.replace(out, path)
+    finally:
+        for p in (ass, out):
+            if os.path.exists(p):
+                os.remove(p)
 
 
 def _audio_args(src_idx: int, has_audio: bool, dur: float, keep: bool):
@@ -105,7 +134,8 @@ def render_clip_scene(scene: dict, clip: dict, keep_audio: bool) -> str:
     parts = [_fit_chain(info["width"], info["height"], scene.get("fit", "auto"), dur, "0:v", "fit")]
     last = "fit"
     if plate_png:
-        parts.append(_plate_chain("fit", 1, dur, "pl"))
+        parts.append(_plate_chain("fit", 1, dur, "pl", scene.get("plate_at", 0.3),
+                                  scene.get("plate_len"), scene.get("plate_y")))
         last = "pl"
     a = _audio_args(0, info["has_audio"], dur, keep_audio)
     if a:

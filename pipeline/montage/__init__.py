@@ -106,10 +106,11 @@ def build_montage(clip_paths: list, instruction: str, out_path: str, prev_plan: 
         progress("🎬 Збираю фінал із переходами...")
         total = render.assemble(segments, transitions, keep, out_path, voice["path"] if voice else None)
         illustrate = plan.get("illustrations", True)
-        if (keep or voice) and (plan.get("subtitles") or illustrate):
+        zoom = plan.get("zoom", True)
+        if (keep or voice) and (plan.get("subtitles") or illustrate or zoom):
             progress("💬 Розпізнаю мову, роблю ілюстрації й субтитри...")
             try:
-                render.enhance_speech(out_path, bool(plan.get("subtitles")), illustrate)
+                render.enhance_speech(out_path, bool(plan.get("subtitles")), illustrate, zoom)
             except Exception as e:
                 logger.warning(f"Субтитри/ілюстрації не вдалось накласти: {e}")
         return out_path, plan, total

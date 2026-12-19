@@ -5,6 +5,7 @@ from pipeline import cancel
 import json
 import logging
 import os
+import re
 import subprocess
 import uuid
 
@@ -83,7 +84,31 @@ def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
             f"[{vin}][pl]overlay=x='16-(w+16)*pow(1-clip((t-{at:.2f})/0.5,0,1),3)':y={y}:format=auto[{vout}]")
 
 
-def enhance_speech(path: str, subs: bool = True, illustrate: bool = True) -> None:
+_EMPH_RE = re.compile(r"\\fscx(?:135|122|128|80)\\fscy")
+
+
+def _ass_secs(t: str) -> float:
+    h, m, s = t.split(":")
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def zoom_moments(ass_text: str, dur: float, min_gap: float = 2.5) -> list:
+    """Моменти (с) появи акцентних субтитрів — у них робимо короткий наїзд камери.
+    Береться початок репліки з виділеним словом; між наїздами ≥ min_gap, не на самому краю відео."""
+    out = []
+    for line in ass_text.splitlines():
+        if not line.startswith("Dialogue:") or not _EMPH_RE.search(line):
+            continue
+        try:
+            t = _ass_secs(line.split(",", 3)[1].strip())
+        except (ValueError, IndexError):
+            continue
+        if 0.5 <= t <= dur - 1.0 and (not out or t - out[-1] >= min_gap):
+            out.append(round(t, 2))
+    return out
+
+
+def enhance_speech(path: str, subs: bool = True, illustrate: bool = True, zoom: bool = True) -> None:
     """Для роликів із мовою: розпізнає її в готовому відео, додає анімовані
     ілюстрації-вставки на ключові думки (як у звичайному пайплайні) і субтитри."""
     from config import SUB_THEMES_ENABLED, BROLL_ENABLED
@@ -102,12 +127,14 @@ def enhance_speech(path: str, subs: bool = True, illustrate: bool = True) -> Non
         except Exception as e:
             logger.warning(f"Ілюстрації не вдалось зробити: {e}")
     theme = pick_sub_themes(("tiktok",))["tiktok"] if SUB_THEMES_ENABLED else None
-    ass = save_ass(build_ass_for_style(words if subs else [], segments if subs else [], "tiktok", theme))
+    full = build_ass_for_style(words, segments, "tiktok", theme) if words else ""
+    pulses = zoom_moments(full, dur) if zoom and full else []
+    ass = save_ass(full if subs and full else build_ass_for_style([], segments if subs else [], "tiktok", theme))
     out = None
     try:
-        if not subs and not items:
+        if not subs and not items and not pulses:
             return
-        out = burn_subtitles(path, ass, broll=items)
+        out = burn_subtitles(path, ass, broll=items, zoom=pulses)
         os.replace(out, path)
     finally:
         broll_mod.cleanup_broll(items)

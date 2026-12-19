@@ -31,6 +31,7 @@ SYSTEM = """\
  "keep_original": false,              // true, якщо автор просить ЗБЕРЕГТИ оригінальне відео (його тривалість і звук) і лише додати підписи/анімації/переходи
  "subtitles": false,                  // true, якщо автор просить субтитри (текст сказаного з відео)
  "illustrations": true,               // анімовані картинки-вставки на ключові думки мовлення; false лише якщо автор просить без них
+ "zoom": true,                        // короткий наїзд камери (~0.5 с) у моменти яскравих субтитрів; false лише якщо автор просить без зуму
  "scenes": [ ... ]
 }
 
@@ -169,7 +170,8 @@ def normalize(plan: dict, clips: list) -> dict:
                            "duration": round(min(3.5, c["info"]["duration"]), 2), "plate": None, "transition": "fade"})
     return {"language": plan.get("language", "uk"), "keep_audio": bool(plan.get("keep_audio", False)),
             "subtitles": bool(plan.get("subtitles", False)),
-            "illustrations": plan.get("illustrations", True) is not False, "scenes": scenes}
+            "illustrations": plan.get("illustrations", True) is not False,
+            "zoom": plan.get("zoom", True) is not False, "scenes": scenes}
 
 
 def _normalize_full(plan: dict, clips: list) -> dict:
@@ -202,4 +204,5 @@ def _normalize_full(plan: dict, clips: list) -> dict:
                            "plate_at": round(ov + 0.6, 2), "plate_len": 4.0})
     return {"language": plan.get("language", "uk"), "keep_audio": True, "keep_original": True,
             "subtitles": bool(plan.get("subtitles", False)),
-            "illustrations": plan.get("illustrations", True) is not False, "scenes": scenes}
+            "illustrations": plan.get("illustrations", True) is not False,
+            "zoom": plan.get("zoom", True) is not False, "scenes": scenes}

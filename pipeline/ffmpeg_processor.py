@@ -294,7 +294,8 @@ def normalize_vertical(input_path: str, width: int = 1080, height: int = 1920) -
     return output_path
 
 
-def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, broll: list = None, color_grade: str = None) -> str:
+def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, broll: list = None, color_grade: str = None,
+                   zoom: list = None, zoom_len: float = 0.5, zoom_amount: float = 0.12) -> str:
     """
     Накладає субтитри на відео у "TikTok-стилі": жирний білий текст з
     товстою чорною обводкою й тінню (читається на будь-якому фоні),
@@ -338,7 +339,7 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:")
     escaped_fonts_dir = fonts_dir.replace("\\", "/").replace(":", "\\:")
 
-    if hook_overlay or broll or color_grade:
+    if hook_overlay or broll or color_grade or zoom:
         # Входи: 0 — відео; далі кліпи-вставки (b-roll), далі PNG-послідовності
         # хуків (зсув у часі через -itsoffset). Ланцюжок оверлеїв: вставки →
         # хуки → субтитри (субтитри завжди зверху). eof_action=pass — після
@@ -348,6 +349,17 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
         if color_grade:
             parts.append(f"[0:v]{color_grade}[cg]")
             prev = "cg"
+        if zoom:
+            # «пульс» зуму: за zoom_len секунд кадр наїжджає до 1+zoom_amount і повертається
+            # (синусоїда), по центру. Зум — лише на відео; вставки/хуки/субтитри йдуть поверх.
+            w, h = _probe_resolution(input_path)
+            pulse = "+".join(f"between(t,{t:.2f},{t + zoom_len:.2f})*sin(PI*(t-{t:.2f})/{zoom_len})" for t in zoom)
+            z = f"(1+{zoom_amount}*({pulse}))"
+            parts.append(
+                f"[{prev}]scale=w='trunc(iw*{z}/2)*2':h='trunc(ih*{z}/2)*2':eval=frame,"
+                f"crop={w}:{h},setsar=1[zm]"
+            )
+            prev = "zm"
 
         for b in broll or []:
             idx += 1

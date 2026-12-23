@@ -5,7 +5,6 @@ from pipeline import cancel
 import json
 import logging
 import os
-import re
 import subprocess
 import uuid
 
@@ -73,18 +72,17 @@ def _fit_chain(w: int, h: int, mode: str, dur: float, label_in: str, label_out: 
 
 def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
                  length: float = None, y=None) -> str:
-    """Плашка виїжджає зліва (ease-out) і гасне наприкінці сцени (або через length с)."""
+    """Плашка м'яко з'являється (0.15 с) і гасне наприкінці сцени (або через length с)."""
     y = "H-h-110" if y is None else y          # внизу екрана, під субтитрами (вони на ~y=1420)
     if length:
         out_st = min(at + length, dur) - 0.35
-        fade = f"fade=t=in:st={at:.2f}:d=0.25:alpha=1,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1"
+        fade = f"fade=t=in:st={at:.2f}:d=0.15:alpha=1,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1"
     else:
-        fade = f"fade=t=out:st={max(0.5, dur - 0.35):.2f}:d=0.3:alpha=1"
+        fade = f"fade=t=in:st={at:.2f}:d=0.15:alpha=1,fade=t=out:st={max(0.5, dur - 0.35):.2f}:d=0.3:alpha=1"
     return (f"[{idx}:v]format=rgba,{fade}[pl];"
-            f"[{vin}][pl]overlay=x='16-(w+16)*pow(1-clip((t-{at:.2f})/0.5,0,1),3)':y={y}:format=auto[{vout}]")
+            f"[{vin}][pl]overlay=x=16:y={y}:format=auto[{vout}]")
 
 
-_EMPH_RE = re.compile(r"\\fscx(?:135|122|128|80)\\fscy")
 
 
 def _ass_secs(t: str) -> float:
@@ -95,9 +93,10 @@ def _ass_secs(t: str) -> float:
 def zoom_moments(ass_text: str, dur: float, min_gap: float = 2.5) -> list:
     """Моменти (с) появи акцентних субтитрів — у них робимо короткий наїзд камери.
     Береться початок репліки з виділеним словом; між наїздами ≥ min_gap, не на самому краю відео."""
+    from pipeline.transcriber import ACCENT
     out = []
     for line in ass_text.splitlines():
-        if not line.startswith("Dialogue:") or not _EMPH_RE.search(line):
+        if not line.startswith("Dialogue:") or ACCENT not in line:
             continue
         try:
             t = _ass_secs(line.split(",", 3)[1].strip())
@@ -111,8 +110,8 @@ def zoom_moments(ass_text: str, dur: float, min_gap: float = 2.5) -> list:
 def enhance_speech(path: str, subs: bool = True, illustrate: bool = True, zoom: bool = True) -> None:
     """Для роликів із мовою: розпізнає її в готовому відео, додає анімовані
     ілюстрації-вставки на ключові думки (як у звичайному пайплайні) і субтитри."""
-    from config import SUB_THEMES_ENABLED, BROLL_ENABLED
-    from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass, pick_sub_themes
+    from config import BROLL_ENABLED
+    from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass
     from pipeline.ffmpeg_processor import burn_subtitles
     from pipeline import broll as broll_mod
 
@@ -126,10 +125,9 @@ def enhance_speech(path: str, subs: bool = True, illustrate: bool = True, zoom: 
             items = broll_mod.build_broll(words, dur, max_n=min(6, 2 + int(dur // 30)), window_end=max(30.0, dur - 4))
         except Exception as e:
             logger.warning(f"Ілюстрації не вдалось зробити: {e}")
-    theme = pick_sub_themes(("tiktok",))["tiktok"] if SUB_THEMES_ENABLED else None
-    full = build_ass_for_style(words, segments, "tiktok", theme) if words else ""
+    full = build_ass_for_style(words, segments, "tiktok") if words else ""
     pulses = zoom_moments(full, dur) if zoom and full else []
-    ass = save_ass(full if subs and full else build_ass_for_style([], segments if subs else [], "tiktok", theme))
+    ass = save_ass(full if subs and full else build_ass_for_style([], segments if subs else [], "tiktok"))
     out = None
     try:
         if not subs and not items and not pulses:

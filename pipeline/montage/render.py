@@ -10,6 +10,7 @@ import uuid
 
 from PIL import Image
 
+from pipeline.caption_style import CAPTION_Y, dim_png
 from config import TMP_DIR
 from pipeline.montage import art
 
@@ -73,16 +74,14 @@ def _fit_chain(w: int, h: int, mode: str, dur: float, label_in: str, label_out: 
 def _plate_chain(vin: str, idx: int, dur: float, vout: str, at: float = 0.3,
                  length: float = None, y=None) -> str:
     """Плашка м'яко з'являється (0.15 с) і гасне наприкінці сцени (або через length с)."""
-    y = "H-h-110" if y is None else y          # внизу екрана, під субтитрами (вони на ~y=1420)
+    y = CAPTION_Y if y is None else y          # одразу під субтитрами, над інтерфейсом платформ
     if length:
         out_st = min(at + length, dur) - 0.35
         fade = f"fade=t=in:st={at:.2f}:d=0.15:alpha=1,fade=t=out:st={out_st:.2f}:d=0.3:alpha=1"
     else:
         fade = f"fade=t=in:st={at:.2f}:d=0.15:alpha=1,fade=t=out:st={max(0.5, dur - 0.35):.2f}:d=0.3:alpha=1"
     return (f"[{idx}:v]format=rgba,{fade}[pl];"
-            f"[{vin}][pl]overlay=x=16:y={y}:format=auto[{vout}]")
-
-
+            f"[{vin}][pl]overlay=x=0:y={y}:format=auto[{vout}]")
 
 
 def _ass_secs(t: str) -> float:
@@ -132,7 +131,7 @@ def enhance_speech(path: str, subs: bool = True, illustrate: bool = True, zoom: 
     try:
         if not subs and not items and not pulses:
             return
-        out = burn_subtitles(path, ass, broll=items, zoom=pulses)
+        out = burn_subtitles(path, ass, broll=items, zoom=pulses, dim=False)   # затемнення вже в сценах, під плашками
         os.replace(out, path)
     finally:
         broll_mod.cleanup_broll(items)
@@ -168,8 +167,12 @@ def render_clip_scene(scene: dict, clip: dict, keep_audio: bool) -> str:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur + 0.1:.2f}", "-i", plate_png]
     parts = [_fit_chain(info["width"], info["height"], scene.get("fit", "auto"), dur, "0:v", "fit")]
     last = "fit"
+    if plate_png or scene.get("dim"):
+        cmd += ["-i", dim_png()]
+        parts.append(f"[fit][{2 if plate_png else 1}:v]overlay=0:0:format=auto[dm]")
+        last = "dm"
     if plate_png:
-        parts.append(_plate_chain("fit", 1, dur, "pl", scene.get("plate_at", 0.3),
+        parts.append(_plate_chain(last, 1, dur, "pl", scene.get("plate_at", 0.3),
                                   scene.get("plate_len"), scene.get("plate_y")))
         last = "pl"
     a = _audio_args(0, info["has_audio"], dur, keep_audio)
@@ -210,7 +213,7 @@ def render_split_scene(scene: dict, clips: dict, keep_audio: bool) -> str:
         pngs.append(png)
         cmd += ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur + 0.1:.2f}", "-i", png]
         y = 40 if i == 0 else H // 2 + 40
-        parts.append(f"[{n}:v]format=rgba[lb{n}];[{last}][lb{n}]overlay=x=20:y={y}[sp{n}]")
+        parts.append(f"[{n}:v]format=rgba[lb{n}];[{last}][lb{n}]overlay=x=0:y={y}[sp{n}]")
         last = f"sp{n}"
         n += 1
     cmd += ["-filter_complex", ";".join(parts), "-map", f"[{last}]"]
@@ -239,7 +242,9 @@ def render_ai_scene(scene: dict, image: Image.Image) -> str:
              f"y='ih/2-(ih/zoom/2)':d={n}:s={W}x{H}:fps={FPS},setsar=1,format=yuv420p[ai]"]
     last = "ai"
     if plate_png:
-        parts.append(_plate_chain("ai", 1, dur, "pl"))
+        cmd += ["-i", dim_png()]
+        parts.append("[ai][2:v]overlay=0:0:format=auto[dm]")
+        parts.append(_plate_chain("dm", 1, dur, "pl"))
         last = "pl"
     cmd += ["-filter_complex", ";".join(parts), "-map", f"[{last}]"]
     cmd += _encode_args(out, False, dur)

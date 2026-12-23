@@ -11,6 +11,7 @@ import re
 import subprocess
 import uuid
 import ffmpeg
+from pipeline.caption_style import dim_png
 from config import TMP_DIR
 
 
@@ -295,7 +296,8 @@ def normalize_vertical(input_path: str, width: int = 1080, height: int = 1920) -
 
 
 def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, broll: list = None, color_grade: str = None,
-                   zoom: list = None, zoom_len: float = 0.5, zoom_amount: float = 0.12) -> str:
+                   zoom: list = None, zoom_len: float = 0.5, zoom_amount: float = 0.12,
+                   dim: bool = True) -> str:
     """
     Накладає субтитри на відео у "TikTok-стилі": жирний білий текст з
     товстою чорною обводкою й тінню (читається на будь-якому фоні),
@@ -339,7 +341,7 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:")
     escaped_fonts_dir = fonts_dir.replace("\\", "/").replace(":", "\\:")
 
-    if hook_overlay or broll or color_grade or zoom:
+    if hook_overlay or broll or color_grade or zoom or dim:
         # Входи: 0 — відео; далі кліпи-вставки (b-roll), далі PNG-послідовності
         # хуків (зсув у часі через -itsoffset). Ланцюжок оверлеїв: вставки →
         # хуки → субтитри (субтитри завжди зверху). eof_action=pass — після
@@ -372,6 +374,14 @@ def burn_subtitles(input_path: str, srt_path: str, hook_overlay: list = None, br
                 f"setpts=PTS-STARTPTS+{b['start']:.3f}/TB[br{idx}]"
             )
             parts.append(f"[{prev}][br{idx}]overlay=x=0:y=0:eof_action=pass[ov{idx}]")
+            prev = f"ov{idx}"
+
+        if dim:
+            # м'яке затемнення знизу під хуками й субтитрами (як на обкладинці)
+            idx += 1
+            cmd += ["-i", dim_png()]
+            w, h = _probe_resolution(input_path)
+            parts.append(f"[{idx}:v]scale={w}:{h}[dim];[{prev}][dim]overlay=0:0[ov{idx}]")
             prev = f"ov{idx}"
 
         for o in hook_overlay or []:

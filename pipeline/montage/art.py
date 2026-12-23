@@ -11,6 +11,7 @@ import uuid
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from config import TMP_DIR
+from pipeline.caption_style import caption_image
 
 W, H, FPS = 1080, 1920, 30
 FONT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -39,37 +40,11 @@ def _wrap(draw, text: str, f, max_w: int) -> list:
     return lines
 
 
-def make_plate(kicker: str, text: str, accent=None, max_w: int = 860) -> str:
-    """Плашка-підпис (RGBA PNG): темна, з кольоровою смужкою зліва, дрібною
-    рубрикою зверху й великою фразою. Повертає шлях до PNG."""
-    accent = accent or random.choice(CHAKRA)
-    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
-    f_big, f_small = font(54), font(28)
-    pad_x, pad_y = 40, 28
-    lines = _wrap(probe, text, f_big, max_w - 2 * pad_x)[:3]
-    line_h = 66
-    kick = (kicker or "").upper()
-    kick_h = 40 if kick else 0
-    tw = max([probe.textlength(l, font=f_big) for l in lines] + [probe.textlength(kick, font=f_small) + 8 if kick else 0])
-    w = int(tw + 2 * pad_x + 10)
-    h = int(kick_h + line_h * len(lines) + 2 * pad_y)
-    pad = 40
-    img = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
-    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rounded_rectangle((pad, pad + 8, pad + w, pad + h + 8), 30, fill=(0, 0, 0, 150))
-    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(14)))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((pad, pad, pad + w, pad + h), 30, fill=(18, 14, 26, 225))
-    d.rounded_rectangle((pad, pad + 18, pad + 8, pad + h - 18), 4, fill=accent + (255,))
-    y = pad + pad_y - 2
-    if kick:
-        d.text((pad + pad_x, y), kick, font=f_small, fill=accent + (255,))
-        y += kick_h
-    for l in lines:
-        d.text((pad + pad_x, y), l, font=f_big, fill=(255, 255, 255, 255))
-        y += line_h
+def make_plate(kicker: str, text: str) -> str:
+    """Плашка-підпис (RGBA PNG на всю ширину кадру) у стилі обкладинки: рубрика,
+    риска, фраза — без коробки. Повертає шлях до PNG."""
     path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_plate.png")
-    img.save(path)
+    caption_image(text, kicker).save(path)
     return path
 
 

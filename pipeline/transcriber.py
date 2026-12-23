@@ -15,8 +15,11 @@
 """
 
 import os
-import random
 import uuid
+from functools import lru_cache
+
+from pipeline.caption_style import LEFT, MINT, RIGHT, WHITE, ass_color, mix
+from pipeline.cover_generator import _load_font, _wrap
 from config import TMP_DIR, OPENAI_API_KEY, ASSEMBLYAI_API_KEY
 from pipeline.ffmpeg_processor import extract_audio
 
@@ -30,20 +33,8 @@ from pipeline.ffmpeg_processor import extract_audio
 # колонку s3_url_<platform> (крім "tiktok" — той лишається в s3_url для
 # зворотної сумісності зі старими рядками БД).
 SUBTITLE_STYLES = {
-    "tiktok": {
-        "font_name": "Montserrat ExtraBold",
-        "font_size": 52,
-        "margin_v": 500,
-        "outline": 3,
-        "shadow": 2,
-    },
-    "instagram": {
-        "font_name": "Montserrat ExtraBold",
-        "font_size": 54,
-        "margin_v": 560,                  # трохи вище за TikTok
-        "outline": 3,
-        "shadow": 2,
-    },
+    "tiktok": {"font_name": "Montserrat ExtraBold", "font_size": 98, "margin_v": 510},
+    "instagram": {"font_name": "Montserrat ExtraBold", "font_size": 100, "margin_v": 520},
 }
 
 
@@ -71,10 +62,8 @@ def build_ass_for_style(word_tuples: list, segments: list, style_name: str) -> s
     """Рендерить ASS-субтитри з уже готової транскрипції у стилі style_name
     (див. SUBTITLE_STYLES). Не звертається до жодного зовнішнього API."""
     style = SUBTITLE_STYLES[style_name]
-    words = [w for w in word_tuples if w[0]]
-    if words:
-        return _word_tuples_to_ass(words, style)
-    return _segments_to_ass(segments, style)
+    words = [w for w in word_tuples if w[0]] or _segments_to_words(segments)
+    return _word_tuples_to_ass(words, style)
 
 
 def transcribe_to_srt(video_path: str, style_name: str = "tiktok") -> tuple[str, str]:
@@ -169,16 +158,21 @@ def _transcribe_assemblyai_words(video_path: str) -> tuple[list, list, str]:
 
 # ── Утиліти ───────────────────────────────────────────────────────────────────
 
-def _segments_to_ass(segments: list, style: dict) -> str:
-    """Fallback: сегменти → ASS (коли word-level недоступний)."""
-    chunks = []
-    for seg in segments:
+def _segments_to_words(segments: list) -> list:
+    """Fallback без пословних таймкодів: ділить час сегмента між словами
+    пропорційно їхній довжині."""
+    out = []
+    for seg in segments or []:
         start = _field(seg, "start", 0) or 0
         end = _field(seg, "end", 0) or 0
-        text = (_field(seg, "text", "") or "").strip()
-        if text:
-            chunks.append((_render_chunk_text(text.split()), start, end))
-    return _chunks_to_ass(chunks, style)
+        words = (_field(seg, "text", "") or "").split()
+        total = sum(len(w) + 1 for w in words)
+        t = start
+        for w in words:
+            d = (end - start) * (len(w) + 1) / total
+            out.append((w, t, t + d))
+            t += d
+    return out
 
 
 def _field(obj, key: str, default=None):
@@ -197,43 +191,90 @@ def _seconds_to_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+MAX_WORDS = 5             # слів на екрані
+MAX_LINES = 2
+PAUSE = 0.6               # пауза, після якої починається нова фраза, с
+
+
 def _word_tuples_to_ass(words: list, style: dict) -> str:
-    """
-    Групує слова в чанки ЗМІННОГО розміру (1-3 слова) — динамічний ритм.
-    ASS (замість SRT) дає повний контроль над шрифтом, розміром і позицією —
-    subtitles filter в ffmpeg застосовує force_style непередбачувано для SRT.
-    """
-    if not words:
-        return ""
-    chunks = [(_render_chunk_text([w[0] for w in ch]), ch[0][1], ch[-1][2]) for ch in _dynamic_chunks(words)]
-    return _chunks_to_ass(chunks, style)
-
-
-def _dynamic_chunks(words: list, solo_probability: float = 0.4) -> list:
-    """
-    Розбиває список (word, start, end) на чанки змінного розміру 1-3 слова —
-    замість фіксованих чанків по 3, які виглядають монотонно.
-
-    Логіка: змістове слово (довге, не службове — те саме правило, що й для
-    кольорового виділення в _pick_highlight_word) з імовірністю
-    solo_probability показується САМЕ, одним словом — "панч"-ефект. Інакше
-    слова групуються по 2-3 разом, як типовий TikTok-стиль субтитрів.
-    """
-    chunks = []
-    i, n = 0, len(words)
-    while i < n:
-        word_text = _strip_punct(words[i][0])
-        is_content_word = len(word_text) >= 5 and word_text.lower() not in _UK_STOPWORDS
-
-        if is_content_word and random.random() < solo_probability:
-            size = 1
+    """Слова → фрази по 3–5 слів → ASS. Кожна фраза — два шари: розмита тінь і чистий
+    текст. ASS (а не SRT) дає повний контроль над шрифтом і позицією."""
+    phrases = _phrases(words)
+    events = []
+    for i, ph in enumerate(phrases):
+        start, end = ph[0][1], ph[-1][2]
+        if i + 1 < len(phrases):
+            nxt = phrases[i + 1][0][1]
+            # без блимання між фразами: тримаємо до наступної, якщо пауза коротка
+            end = nxt if nxt - end < PAUSE else end + 0.25
         else:
-            size = random.choice([2, 3])
+            end += 0.25
+        texts = [w[0] for w in ph]
+        events.append((_SHADOW + " ".join(texts), start, end, 0))
+        events.append((_render_phrase(texts), start, end, 1))
+    return _events_to_ass(events, style)
 
-        size = min(size, n - i)
-        chunks.append(words[i:i + size])
-        i += size
-    return chunks
+
+def _phrases(words: list) -> list:
+    """Ділить (word, start, end) на фрази: межі — паузи й кінець речення, далі рівні
+    частини до MAX_WORDS слів / MAX_LINES рядків. Прийменник чи сполучник не
+    лишається висіти в кінці фрази."""
+    groups, cur = [], []
+    for w in words:
+        if cur and (w[1] - cur[-1][2] >= PAUSE or cur[-1][0][-1] in ".!?…"):
+            groups.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        groups.append(cur)
+
+    # коротенькі уривки (1–2 слова) приєднуємо до сусіда, якщо між ними немає паузи
+    merged = []
+    for g in groups:
+        if (merged and min(len(g), len(merged[-1])) < 3 and g[0][1] - merged[-1][-1][2] < PAUSE
+                and _fits(merged[-1] + g)):
+            merged[-1] = merged[-1] + g
+        else:
+            merged.append(g)
+
+    out = []
+    for g in merged:
+        for k in range(1, len(g) + 1):
+            parts = _split_even(g, k)
+            if all(_fits(p) for p in parts):
+                break
+        out += parts
+    return out
+
+
+def _fits(ph: list) -> bool:
+    if len(ph) == 1:
+        return True
+    return len(ph) <= MAX_WORDS and len(_wrap(" ".join(w[0] for w in ph), _measure_font(), 1080 - LEFT - RIGHT)) <= MAX_LINES
+
+
+@lru_cache(maxsize=1)
+def _measure_font():
+    """Шрифт для вимірювання ширини фрази. Розмір в ASS — це висота рядка Montserrat
+    (1.219 em), тому для Pillow ділимо; беремо найбільший зі стилів."""
+    return _load_font(round(max(s["font_size"] for s in SUBTITLE_STYLES.values()) / 1.219))
+
+
+def _split_even(g: list, k: int) -> list:
+    n = len(g)
+    cuts = [round(i * n / k) for i in range(k + 1)]
+    for i in range(1, k):
+        if cuts[i] - cuts[i - 1] > 2 and _strip_punct(g[cuts[i] - 1][0]).lower() in _HANGING:
+            cuts[i] -= 1
+    return [g[a:b] for a, b in zip(cuts, cuts[1:]) if b > a]
+
+
+# Слова, які не мають лишатися останніми у фразі
+_HANGING = {
+    "і", "й", "та", "а", "але", "чи", "що", "щоб", "як", "коли", "де", "бо", "не", "ні", "у", "в", "на",
+    "з", "із", "зі", "до", "від", "по", "за", "під", "над", "про", "для", "без", "при", "через", "це", "якщо",
+    "и", "но", "или", "что", "чтобы", "как", "когда", "с", "со", "к", "от", "о", "об", "из", "если", "это",
+}
 
 
 # Короткі українські службові слова, які не виділяємо кольором (не несуть змістового навантаження)
@@ -271,34 +312,36 @@ def _pick_highlight_word(words: list) -> str | None:
 
 # ── Стиль субтитрів ──────────────────────────────────────────────────────────
 #
-# Один спокійний стиль на всі відео: жирний гротеск обкладинки, білий текст,
-# у фразі виділено ОДНЕ ключове слово — лише кольором (без плашок, іншого шрифту
-# чи масштабу). Регістр — як у мовленні. Поява — м'який fade без стрибків.
-ACCENT = "&H96F5D7&"          # м'ятно-жовтий (ASS BGR; RGB 215,245,150)
-_FADE = "{\\fad(150,0)}"
+# Та сама мова, що й на обкладинці (pipeline/caption_style.py): жирний гротеск,
+# біле, вирівнювання по лівому полю. У фразі ОДНЕ ключове слово, виділене лише
+# кольором — м'ятно-жовтим градієнтом заголовка. Замість обводки — м'яка
+# розмита тінь. Регістр — як у мовленні, поява — fade 0.15 с.
+ACCENT = ass_color(MINT)      # перша літера ключового слова (за нею montage шукає моменти зуму)
+_FADE = "\\fad(150,0)"
+_SHADOW = "{" + _FADE + "\\1c&H000000&\\1a&H30&\\3c&H000000&\\3a&H60&\\bord5\\blur12}"
 
 
-def _render_chunk_text(words: list) -> str:
-    """ASS-текст фрази: білий, ключове слово — акцентним кольором. Фрази з одного
-    слова не фарбуємо — інакше колір блимав би щосекунди."""
+def _gradient_word(word: str) -> str:
+    n = max(1, len(word) - 1)
+    return "".join(f"{{\\1c{ass_color(mix(i / n))}}}{ch}" for i, ch in enumerate(word))
+
+
+def _render_phrase(words: list) -> str:
     highlight = _pick_highlight_word(words) if len(words) > 1 else None
+    white = ass_color(WHITE)
     parts = []
     for w in words:
         if w == highlight:
-            parts.append(f"{{\\c{ACCENT}}}{w}{{\\c&HFFFFFF&}}")
+            parts.append(f"{_gradient_word(w)}{{\\1c{white}}}")
             highlight = None
         else:
             parts.append(w)
-    return _FADE + " ".join(parts)
+    return f"{{{_FADE}\\1c{white}}}" + " ".join(parts)
 
 
-def _chunks_to_ass(chunks: list, style: dict) -> str:
-    """
-    chunks: список (text, start_sec, end_sec)
-    Повертає повний ASS-файл з заголовком і подіями.
-    PlayResX/Y задаємо 1080×1920 — відповідає нормалізованому відео.
-    Fontsize/MarginV беруться зі style — різні для кожної платформи.
-    """
+def _events_to_ass(events: list, style: dict) -> str:
+    """events: список (text, start_sec, end_sec, layer). PlayRes 1080×1920 —
+    відповідає нормалізованому відео."""
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -311,21 +354,18 @@ def _chunks_to_ass(chunks: list, style: dict) -> str:
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{style['font_name']},{style['font_size']},"
-        f"&H00FFFFFF,&H00000000,&H80000000,"  # білий текст, чорна обводка, напівпрозорий shadow
-        f"{style.get('bold', -1)},0,0,0,100,100,0,0,1,{style['outline']},{style['shadow']},"
-        f"2,20,20,{style['margin_v']},1\n"       # Alignment=2 (знизу по центру)
+        f"&H00FFFFFF,&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,0,0,"
+        f"1,{LEFT},{RIGHT},{style['margin_v']},1\n"       # Alignment=1 (знизу зліва)
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
-    events = []
-    for ch in chunks:
-        text, start, end = ch[0], ch[1], ch[2]
-        layer = ch[3] if len(ch) > 3 else 0
-        s = _seconds_to_ass_time(start)
-        e = _seconds_to_ass_time(end)
-        events.append(f"Dialogue: {layer},{s},{e},Default,,0,0,0,,{text}")
-    return header + "\n".join(events) + "\n"
+    lines = [
+        f"Dialogue: {layer},{_seconds_to_ass_time(start)},{_seconds_to_ass_time(end)},Default,,0,0,0,,{text}"
+        for text, start, end, layer in events
+    ]
+    return header + "\n".join(lines) + "\n"
 
 
 def save_ass(content: str) -> str:

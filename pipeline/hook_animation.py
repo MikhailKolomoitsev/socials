@@ -27,11 +27,11 @@ import os
 import shutil
 import uuid
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from config import TMP_DIR, OPENAI_API_KEY
 from pipeline.broll import _locate
-from pipeline.cover_generator import _load_font, _wrap
+from pipeline.caption_style import CAPTION_Y, caption_image
 
 logger = logging.getLogger(__name__)
 
@@ -40,15 +40,6 @@ HOOK_DURATION = 4.0           # секунд на один хук
 MIDDLE_HOOK_AT = 10.0         # другий хук — приблизно на 10-й секунді
 END_MARGIN = 0.5              # кінцевий хук закінчується за стільки секунд до кінця
 MIN_GAP = 1.0                 # мінімальна пауза між двома хуками
-
-CARD_W = 940
-CARD_X = (1080 - CARD_W) // 2
-CARD_Y = 1450                 # нижня частина кадру, під субтитрами (вони закінчуються ~y=1360-1420)
-PAD = 36
-TEXT_SIZE = 58
-
-CARD_BG = (6, 12, 34, 225)
-WHITE = (255, 255, 255)
 
 FADE = 0.15                   # м'яка поява/зникнення, с
 
@@ -153,8 +144,6 @@ def _plan_hooks(timed_transcript: str, word_tuples=None):
     return hooks or None
 
 
-
-
 def _schedule(duration: float, hooks: list) -> list:
     """[(індекс_хука, початок_у_секундах)] — без накладань. Початок прив'язаний до
     моменту, коли спікер каже цю думку (anchor); якщо його не знайдено — старі
@@ -184,13 +173,6 @@ def _schedule(duration: float, hooks: list) -> list:
 # ── Рендер ────────────────────────────────────────────────────────────────────
 
 
-
-
-
-def _progress(t: float, window: tuple) -> float:
-    return (t - window[0]) / (window[1] - window[0])
-
-
 def _scale_alpha(img: Image.Image, factor: float) -> Image.Image:
     if factor >= 0.999:
         return img
@@ -200,41 +182,15 @@ def _scale_alpha(img: Image.Image, factor: float) -> Image.Image:
     return out
 
 
-
-
-class _Hook:
-    """Розкладка й статична картка одного хука — рахується один раз."""
-
-    def __init__(self, text: str):
-        text_font = _load_font(TEXT_SIZE)
-        lines = _wrap(text, text_font, CARD_W - 2 * PAD)[:3]
-        line_h = TEXT_SIZE + 10
-        self.card_h = 2 * PAD + len(lines) * line_h
-
-        # Фон картки — у 2× і зменшення (згладжені краї; Pillow не вміє AA для фігур)
-        s = 2
-        big = Image.new("RGBA", (CARD_W * s, self.card_h * s), (0, 0, 0, 0))
-        ImageDraw.Draw(big).rounded_rectangle(
-            [0, 0, CARD_W * s - 1, self.card_h * s - 1], radius=36 * s, fill=CARD_BG,
-        )
-        self.base = big.resize((CARD_W, self.card_h), Image.LANCZOS)
-        d = ImageDraw.Draw(self.base)
-        for i, line in enumerate(lines):
-            x = (CARD_W - d.textlength(line, font=text_font)) / 2
-            d.text((x, PAD + i * line_h), line, font=text_font, fill=WHITE + (255,))
-
-    def frame(self, t: float) -> Image.Image:
-        """Кадр у момент t (секунди від початку хука): м'яка поява й зникнення."""
-        alpha = min(_progress(t, (0.0, FADE)), _progress(HOOK_DURATION - t, (0.0, FADE)))
-        return _scale_alpha(self.base.copy(), alpha)
-
-
 def render_hook(text: str, out_dir: str) -> int:
-    """Рендерить PNG-послідовність f0000.png… в out_dir. Повертає кількість кадрів."""
-    hook = _Hook(text)
+    """Рендерить PNG-послідовність f0000.png… в out_dir (м'яка поява й зникнення).
+    Повертає кількість кадрів."""
+    base = caption_image(text)
     total = int(HOOK_DURATION * HOOK_FPS)
     for n in range(total):
-        hook.frame(n / HOOK_FPS).save(os.path.join(out_dir, f"f{n:04d}.png"), compress_level=1)
+        t = n / HOOK_FPS
+        alpha = max(0.0, min(1.0, t / FADE, (HOOK_DURATION - t) / FADE))
+        _scale_alpha(base, alpha).save(os.path.join(out_dir, f"f{n:04d}.png"), compress_level=1)
     return total
 
 
@@ -262,7 +218,7 @@ def build_hook_overlay(transcript: str, word_tuples, segments, duration: float):
             os.makedirs(out_dir, exist_ok=True)
             overlays.append({
                 "pattern": os.path.join(out_dir, "f%04d.png"),
-                "fps": HOOK_FPS, "x": CARD_X, "y": CARD_Y, "start": start, "dir": out_dir,
+                "fps": HOOK_FPS, "x": 0, "y": CAPTION_Y, "start": start, "dir": out_dir,
             })
             render_hook(h["text"], out_dir)
         return overlays or None

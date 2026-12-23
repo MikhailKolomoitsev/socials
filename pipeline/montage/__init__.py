@@ -72,6 +72,9 @@ def build_montage(clip_paths: list, instruction: str, out_path: str, prev_plan: 
     scenes = plan["scenes"]
     if voice:
         _fit_to_voice(scenes, by_idx, voice["duration"] + 0.5)
+    if plan.get("subtitles"):
+        for s in scenes:
+            s["dim"] = True               # м'яке затемнення під субтитрами
     logger.info("Montage plan: " + ", ".join(s["type"] for s in scenes))
 
     # AI-ілюстрації генеруємо паралельно, поки ffmpeg рендерить решту

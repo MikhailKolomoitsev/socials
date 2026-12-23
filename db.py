@@ -522,8 +522,8 @@ def hide_instagram_video(video_id: int) -> None:
 
 
 def count_pending_instagram_reels() -> int:
-    """Скільки оброблених відео ще НЕ опубліковано в Instagram — для періодичного
-    нагадування "обери рілс" (main.py:_ig_reminder_job)."""
+    """Скільки оброблених відео ще НЕ опубліковано в Instagram — для щоденного
+    нагадування (main.py:_daily_reels_reminder_job)."""
     with get_conn() as conn:
         row = conn.execute("""
             SELECT COUNT(*) as cnt FROM videos
@@ -872,49 +872,6 @@ def count_reels_today() -> int:
             WHERE date(instagram_published_at) = date('now')
         """).fetchone()
     return row["cnt"]
-
-
-# ── Періодичні нагадування (стан для "раз на N днів") ────────────────────────
-
-def get_last_reminder_at(kind: str) -> Optional[datetime]:
-    """Коли востаннє РЕАЛЬНО надсилалось нагадування цього типу (не щоразу,
-    коли job перевіряв умову — лише коли повідомлення дійсно пішло). Стан у
-    БД, а не в job_queue-розкладі, щоб пережити редеплой без збою кадансу
-    (main.py:_ig_reminder_job)."""
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT sent_at FROM reminder_log WHERE kind=? ORDER BY sent_at DESC LIMIT 1",
-            (kind,),
-        ).fetchone()
-    if not row:
-        return None
-    return datetime.fromisoformat(row["sent_at"].replace(" ", "T"))
-
-
-def log_reminder_sent(kind: str):
-    with get_conn() as conn:
-        conn.execute("INSERT INTO reminder_log (kind) VALUES (?)", (kind,))
-
-
-# ── Каруселі, "загублені" на півдорозі ───────────────────────────────────────
-
-def get_unscheduled_carousels(limit: int = 10) -> list:
-    """Каруселі, створені (create_carousel — слайди вже на S3), але так і НЕ
-    доведені до кінця: без публікації і без активного запису в publish_queue
-    (власник не дообрав підпис/час, або той запис впав). Для періодичного
-    Instagram-нагадування (main.py:_ig_reminder_job)."""
-    with get_conn() as conn:
-        rows = conn.execute("""
-            SELECT c.* FROM carousels c
-            WHERE c.instagram_media_id IS NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM publish_queue q
-                WHERE q.carousel_id = c.id AND q.status = 'pending'
-              )
-            ORDER BY c.created_at ASC
-            LIMIT ?
-        """, (limit,)).fetchall()
-    return [dict(r) for r in rows]
 
 
 # ── Невдала обробка відео ────────────────────────────────────────────────────

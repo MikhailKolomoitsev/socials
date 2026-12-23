@@ -2611,21 +2611,6 @@ async def _daily_reels_reminder_job(context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ── Періодичне нагадування "обери контент для Instagram" ─────────────────────
-#
-# Раз на ~3 дні (не за job_queue-розкладом — той губиться при кожному
-# редеплої — а за станом у БД, db.get_last_reminder_at, щоб каданс пережив
-# рестарт), і ЛИШЕ якщо є що показати: неопубліковані в Instagram TikTok-
-# відео і/або каруселі, доведені до половини (створені, але без підпису/часу
-# публікації). Перевіряється щодня о 12:00 Києва (окремо від 13:00 TikTok-
-# нагадування, щоб не приходили обидва одночасно).
-
-IG_REMINDER_HOUR_KYIV = 12
-IG_REMINDER_MINUTE_KYIV = 0
-IG_REMINDER_MIN_DAYS = 3
-IG_REMINDER_KIND = "ig_choose_reel"
-
-
 async def _instagram_token_refresh_job(context: ContextTypes.DEFAULT_TYPE):
     """Щодня викликає _get_valid_token_and_user_id — оновлює токен за 10 днів
     до закінчення, навіть якщо в Instagram довго нічого не публікували."""
@@ -2637,33 +2622,6 @@ async def _instagram_token_refresh_job(context: ContextTypes.DEFAULT_TYPE):
             chat_id=TELEGRAM_ALLOWED_USER_ID,
             text=f"⚠️ Instagram токен не оновився: {e}\n\nПройди /auth/instagram/login заново.",
         )
-
-
-async def _ig_reminder_job(context: ContextTypes.DEFAULT_TYPE):
-    last_sent = db.get_last_reminder_at(IG_REMINDER_KIND)
-    if last_sent and (datetime.now() - last_sent) < timedelta(days=IG_REMINDER_MIN_DAYS):
-        return
-
-    pending_reels = db.count_pending_instagram_reels()
-    unscheduled_carousels = db.get_unscheduled_carousels(limit=5)
-    if not pending_reels and not unscheduled_carousels:
-        return  # нема чого нагадувати — не логуємо відправку, спробуємо знову завтра
-
-    lines = ["🔔 Нагадування (раз на кілька днів):\n"]
-    if pending_reels:
-        lines.append(f"🎬 {pending_reels} TikTok-відео ще не в Instagram Reels — обери одне в «{BTN_IG_PENDING}».")
-    if unscheduled_carousels:
-        lines.append(
-            f"📚 {len(unscheduled_carousels)} карусель(і) створено, але не доведено до кінця "
-            "(без підпису/часу публікації) — доверши через /nocap або підпис текстом."
-        )
-
-    await context.bot.send_message(
-        chat_id=TELEGRAM_ALLOWED_USER_ID,
-        text="\n".join(lines),
-        reply_markup=_main_menu_keyboard(),
-    )
-    db.log_reminder_sent(IG_REMINDER_KIND)
 
 
 # ── Google Drive auto-poller ──────────────────────────────────────────────────
@@ -3115,24 +3073,11 @@ def main():
         f"Щоденне нагадування: {DAILY_REMINDER_HOUR_KYIV:02d}:{DAILY_REMINDER_MINUTE_KYIV:02d} за Києвом."
     )
 
-    # Нагадування "обери контент для Instagram" — раз на ~3 дні (перевірка
-    # щодня о 12:00 Києва, сам job вирішує чи вже минуло 3 дні й чи є що
-    # показати — див. _ig_reminder_job).
     app.job_queue.run_daily(
         _instagram_token_refresh_job,
         time=dt_time(hour=4, minute=0, tzinfo=_KYIV_TZ),
         name="instagram_token_refresh",
     )
-    app.job_queue.run_daily(
-        _ig_reminder_job,
-        time=dt_time(hour=IG_REMINDER_HOUR_KYIV, minute=IG_REMINDER_MINUTE_KYIV, tzinfo=_KYIV_TZ),
-        name="ig_reminder",
-    )
-    logger.info(
-        f"Instagram-нагадування: перевірка о {IG_REMINDER_HOUR_KYIV:02d}:{IG_REMINDER_MINUTE_KYIV:02d} "
-        f"за Києвом, надсилається не частіше ніж раз на {IG_REMINDER_MIN_DAYS} дні."
-    )
-
     logger.info("Бот запущено. Очікую відео...")
     app.run_polling(drop_pending_updates=True)
 

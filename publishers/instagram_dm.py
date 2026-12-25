@@ -33,11 +33,10 @@
 import time
 from datetime import datetime, timezone
 
-import requests
-
 from pipeline import cancel
 
 import db
+from publishers.instagram import call_api
 
 GRAPH_URL = "https://graph.instagram.com/v23.0"
 
@@ -45,9 +44,7 @@ GRAPH_URL = "https://graph.instagram.com/v23.0"
 def _get(url: str, access_token: str, params: dict = None) -> dict:
     params = dict(params or {})
     params["access_token"] = access_token
-    resp = requests.get(url, params=params, timeout=20)
-    resp.raise_for_status()
-    return resp.json()
+    return call_api("GET", url, params=params, timeout=20)
 
 
 def list_conversations(access_token: str, ig_user_id: str) -> list:
@@ -97,6 +94,9 @@ def _is_within_24h(updated_time) -> bool:
         return False
     try:
         raw = str(updated_time)
+        if "T" in raw:                    # "2026-12-24T10:00:00+0000"
+            dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S%z")
+            return (datetime.now(timezone.utc) - dt).total_seconds() < 24 * 3600
         # updated_time приходить як unix-секунди або unix-мілісекунди залежно від поля.
         ts = int(raw)
         if len(raw) > 10:
@@ -128,16 +128,12 @@ def list_dm_candidates(access_token: str, ig_user_id: str) -> list:
 
 
 def send_dm(access_token: str, ig_user_id: str, igsid: str, text: str) -> dict:
-    resp = requests.post(
-        f"{GRAPH_URL}/{ig_user_id}/messages",
+    return call_api(
+        "POST", f"{GRAPH_URL}/{ig_user_id}/messages",
         params={"access_token": access_token},
         json={"recipient": {"id": igsid}, "message": {"text": text}},
         timeout=20,
     )
-    data = resp.json()
-    if resp.status_code >= 400 or "error" in data:
-        raise RuntimeError(str(data.get("error", data)))
-    return data
 
 
 def run_broadcast(

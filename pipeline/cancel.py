@@ -17,6 +17,7 @@ import time
 import uuid
 
 _event: contextvars.ContextVar = contextvars.ContextVar("cancel_event", default=None)
+_lock = threading.Lock()
 _jobs: dict = {}                       # job_id -> {"task", "event", "key"}
 
 
@@ -28,6 +29,31 @@ def check() -> None:
     ev = _event.get()
     if ev is not None and ev.is_set():
         raise Cancelled()
+
+
+def seal() -> None:
+    """Точка неповернення: одразу після цього дія стане публічною. Якщо вже скасовано —
+    Cancelled; інакше «Скасувати» більше не діє (див. cancel), доки не буде unseal().
+    Без цього публікація йшла в мережу, а бот писав «Скасовано» і не записував її в базу."""
+    ev = _event.get()
+    if ev is None:
+        return
+    with _lock:
+        if ev.is_set():
+            raise Cancelled()
+        ev.sealed = True
+
+
+def unseal() -> None:
+    ev = _event.get()
+    if ev is not None:
+        ev.sealed = False
+
+
+def is_requested() -> bool:
+    """True, якщо зупинити попросив користувач (а не вимкнення бота)."""
+    ev = _event.get()
+    return ev is not None and ev.is_set()
 
 
 def sleep(seconds: float) -> None:
@@ -68,13 +94,17 @@ def is_running(key: str) -> bool:
     return any(j["key"] == key for j in _jobs.values())
 
 
-def cancel(job_id: str) -> bool:
+def cancel(job_id: str) -> str:
+    """"stopped" — зупиняємо; "late" — вже публікується; "" — дія завершилась."""
     job = _jobs.get(job_id)
     if not job:
-        return False
-    job["event"].set()
+        return ""
+    with _lock:
+        if getattr(job["event"], "sealed", False):
+            return "late"
+        job["event"].set()
     job["task"].cancel()
-    return True
+    return "stopped"
 
 
 def start(factory, key: str = "") -> str:

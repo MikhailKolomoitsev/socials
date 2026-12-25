@@ -41,12 +41,10 @@ Telegram бот — точка входу.
      повторно з "📸 Опубліковані Reels"), ніколи автоматично
   6. Щодня о 13:00 за Києвом (18:00 за Балі) — нагадування, ЯКЩО сьогодні
      ще не опубліковано Reels в Instagram (ціль — один на день)
-  7. Раз на ~3 дні (якщо є що показати) — нагадування обрати TikTok-відео
-     для Instagram Reels і/або довести до кінця незаплановану карусель
-  8. Якщо пайплайн обробки впав — відео потрапляє у "⚠️ Невдалі відео" з
+  7. Якщо пайплайн обробки впав — відео потрапляє у "⚠️ Невдалі відео" з
      кнопкою "Спробувати ще раз" (повторне завантаження з джерела: Telegram
      file_id / Google Drive file_id / URL — і той самий пайплайн заново)
-  9. YouTube Shorts — за замовчуванням ПОВНІСТЮ автоматична публічна
+  8. YouTube Shorts — за замовчуванням ПОВНІСТЮ автоматична публічна
      публікація (жодної кнопки): одразу після обробки, ще до видалення
      тимчасових файлів (publishers/youtube.py — YouTube Data API не вміє
      "pull from URL", тільки прямий upload локального файлу). Працює лише
@@ -72,7 +70,7 @@ import json
 import logging
 import math
 import os
-import subprocess
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, time as dt_time
@@ -112,7 +110,7 @@ from publishers.instagram import publish_reel, adapt_caption_for_instagram, get_
 from publishers.instagram_dm import list_dm_candidates, run_broadcast
 from publishers.tiktok import list_recent_public_videos as tiktok_list_recent_public_videos, publish_video as tiktok_publish_video
 from publishers.youtube import publish_short as youtube_publish_short
-from pipeline.drive_watcher import list_all_videos, download_file as drive_download, is_processing, mark_processing, unmark_processing, extract_file_id
+from pipeline.drive_watcher import list_all_videos, download_file as drive_download, get_file_name as drive_file_name, is_processing, mark_processing, unmark_processing, extract_file_id
 from config import GOOGLE_DRIVE_FOLDER_ID
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [BOT] %(message)s")
@@ -125,7 +123,19 @@ logger = logging.getLogger(__name__)
 # ── Guards ────────────────────────────────────────────────────────────────────
 
 def is_allowed(update: Update) -> bool:
-    return update.effective_user.id == TELEGRAM_ALLOWED_USER_ID
+    return bool(update.effective_user) and update.effective_user.id == TELEGRAM_ALLOWED_USER_ID
+
+
+async def _status(msg, text: str, **kwargs) -> bool:
+    """Оновлює службове повідомлення. Збій Telegram тут не має валити саму роботу:
+    раніше через нього вже опубліковане відео потрапляло в «Невдалі», а повтор
+    створював дубль."""
+    try:
+        await msg.edit_text(text, **kwargs)
+        return True
+    except Exception as e:
+        logger.warning(f"Не вдалось оновити повідомлення: {e}")
+        return False
 
 
 # ── Постійне меню кнопок ─────────────────────────────────────────────────────
@@ -251,7 +261,10 @@ async def handle_cancel_job_callback(update: Update, context: ContextTypes.DEFAU
     if not is_allowed(update):
         await query.answer()
         return
-    if cancel.cancel(query.data.split(":", 1)[1]):
+    result = cancel.cancel(query.data.split(":", 1)[1])
+    if result == "late":
+        await query.answer("Запізно: уже публікується, скасувати не можна", show_alert=True)
+    elif result:
         await query.answer("Зупиняю…")
     else:
         await query.answer("Ця дія вже завершилась")
@@ -275,8 +288,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "сторітейл-карусель в Instagram.\n\n"
         "/status — статус сьогоднішніх публікацій в TikTok\n"
         "/queue — заплановані Instagram-каруселі\n"
-        "/test_ig — безпечна перевірка, чи працює публікація в Instagram (нічого не публікує)\n"
-        "/dm_blast <текст> — одноразова розсилка в Instagram Direct усім, хто вже писав\n\n"
+        "/test\\_ig — безпечна перевірка, чи працює публікація в Instagram (нічого не публікує)\n"
+        "/dm\\_blast <текст> — одноразова розсилка в Instagram Direct усім, хто вже писав\n\n"
         f"Кнопки внизу:\n"
         f"{BTN_TIKTOK_PENDING} — оброблені відео, ще не відправлені в TikTok, з кнопкою на кожне\n"
         f"{BTN_TIKTOK_SENT} — відео, вже відправлені в TikTok, з темою кожного і кнопкою «Відправити повторно»\n"
@@ -285,9 +298,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{BTN_YOUTUBE_PENDING} — відео, вже в TikTok, ще НЕ в YouTube Shorts, з кнопкою публікації\n"
         f"{BTN_YOUTUBE_FAILED} — усі відео з помилкою автопублікації в YouTube Shorts, з кнопкою «Спробувати ще раз»\n"
         f"{BTN_STATS} — перегляди/лайки/коменти TikTok і що варто запостити в Instagram\n"
-        f"{BTN_FAILED} — відео, де обробка впала, з кнопкою «Спробувати ще раз»\n\n"
-        "Раз на ~3 дні також нагадаю обрати відео для Instagram Reels і/або "
-        "доробити незаплановану карусель, якщо є що.",
+        f"{BTN_FAILED} — відео, де обробка впала, з кнопкою «Спробувати ще раз»",
         parse_mode="Markdown",
         reply_markup=_main_menu_keyboard(),
     )
@@ -312,7 +323,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     if not is_allowed(update):
         return
-    items = db.get_pending_queue()
+    items = db.get_scheduled_queue()
     if not items:
         await update.message.reply_text(
             "Запланованих Instagram-каруселей немає.\n\n"
@@ -320,7 +331,10 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "дивись 📋/✅/🎬/📸 в меню.)"
         )
         return
-    lines = [f"• карусель #{i['carousel_id']} о {i['scheduled_at'][:16]} (UTC)" for i in items]
+    def kyiv(raw: str) -> str:
+        return datetime.fromisoformat(raw).replace(tzinfo=ZoneInfo("UTC")).astimezone(_KYIV_TZ).strftime("%d.%m %H:%M")
+
+    lines = [f"• карусель #{i['carousel_id']} — {kyiv(i['scheduled_at'])} (Київ)" for i in items]
     await update.message.reply_text("📅 Заплановані Instagram-каруселі:\n" + "\n".join(lines))
 
 
@@ -378,11 +392,23 @@ def _attach_tiktok_views(videos: list) -> list:
         logger.warning(f"Не вдалось отримати video.list з TikTok: {e}")
         return videos
 
-    used_public_ids = {v["tiktok_public_video_id"] for v in videos if v.get("tiktok_public_video_id")}
+    used_public_ids = db.get_matched_tiktok_ids()
+    by_id = {pv["id"]: pv for pv in public_videos}
+
+    def save(cand: dict, pv: dict):
+        views, likes, comments = (pv.get(k, 0) for k in ("view_count", "like_count", "comment_count"))
+        share_url = pv.get("share_url", "")
+        db.match_tiktok_public_video(cand["id"], pv["id"], views, share_url, likes, comments)
+        cand.update(tiktok_public_video_id=pv["id"], tiktok_public_views=views, tiktok_public_likes=likes,
+                    tiktok_public_comments=comments, tiktok_public_share_url=share_url)
 
     for cand in videos:
         if cand.get("tiktok_public_video_id"):
-            continue  # вже зіставлено раніше — не перезаписуємо
+            # зіставлення не міняємо, а от цифри освіжаємо — інакше перегляди
+            # назавжди лишались би такими, як у момент першої перевірки
+            if cand["tiktok_public_video_id"] in by_id:
+                save(cand, by_id[cand["tiktok_public_video_id"]])
+            continue
 
         try:
             draft_time = datetime.fromisoformat(cand["tiktok_published_at"])
@@ -405,16 +431,7 @@ def _attach_tiktok_views(videos: list) -> list:
         # інше відео (власник міг публікувати в іншому порядку/з затримкою).
         if best and best_diff is not None and best_diff <= 7 * 86400:
             used_public_ids.add(best["id"])
-            views = best.get("view_count", 0)
-            likes = best.get("like_count", 0)
-            comments = best.get("comment_count", 0)
-            share_url = best.get("share_url", "")
-            db.match_tiktok_public_video(cand["id"], best["id"], views, share_url, likes, comments)
-            cand["tiktok_public_video_id"] = best["id"]
-            cand["tiktok_public_views"] = views
-            cand["tiktok_public_likes"] = likes
-            cand["tiktok_public_comments"] = comments
-            cand["tiktok_public_share_url"] = share_url
+            save(cand, best)
 
     return videos
 
@@ -805,14 +822,18 @@ async def handle_publish_youtube_callback(update: Update, context: ContextTypes.
     local_path = None
     try:
         local_path = await asyncio.to_thread(_download_direct_url, video["s3_url"])
-        title = video.get("tiktok_caption") or video.get("original_filename") or "Short"
+        part = re.search(r" \(частина \d+/\d+\)$", video.get("original_filename") or "")
+        title = _youtube_title(video.get("tiktok_caption") or video.get("original_filename"), part[0] if part else "")
         publish_at = db.reserve_youtube_slot(video_id, YOUTUBE_PUBLISH_INTERVAL_MINUTES)
         yt_video_id = await asyncio.to_thread(
             youtube_publish_short, local_path, title, video.get("transcript") or "",
             video.get("cover_s3_url"), publish_at,
         )
         db.set_youtube_published(video_id, yt_video_id)
-        await query.edit_message_text("✅ " + _youtube_result_line(yt_video_id, publish_at).removeprefix("📺 "))
+        await _status(query.message, "✅ " + _youtube_result_line(yt_video_id, publish_at).removeprefix("📺 "))
+    except (asyncio.CancelledError, cancel.Cancelled):
+        db.clear_youtube_slot(video_id)
+        raise
     except Exception as e:
         db.clear_youtube_slot(video_id)
         logger.error(f"Помилка публікації в YouTube: {e}", exc_info=True)
@@ -989,14 +1010,15 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
             caption=insta_caption,
             cover_url=video.get("cover_s3_url"),
         )
-        db.set_instagram_published(video_id, media_id, insta_caption)
-        # Reels — останній крок: файли відео більше не потрібні, прибираємо зі сховища
-        await asyncio.to_thread(cleanup_after_reel, video_id)
-        prefix = "✅ ПОВТОРНО опубліковано" if is_resend else "✅ Опубліковано"
-        await query.edit_message_text(f"{prefix} в Instagram Reels (media_id={media_id}).")
     except Exception as e:
         logger.error(f"Помилка публікації в Instagram: {e}", exc_info=True)
         await query.edit_message_text(f"❌ Помилка публікації в Instagram: {e}")
+        return
+    db.set_instagram_published(video_id, media_id, insta_caption)
+    # Reels — останній крок: файли відео більше не потрібні, прибираємо зі сховища
+    await asyncio.to_thread(cleanup_after_reel, video_id)
+    prefix = "✅ ПОВТОРНО опубліковано" if is_resend else "✅ Опубліковано"
+    await _status(query.message, f"{prefix} в Instagram Reels (media_id={media_id}).")
 
 
 @cancellable("Нова обкладинка")
@@ -1115,37 +1137,39 @@ async def handle_publish_tiktok_callback(update: Update, context: ContextTypes.D
             caption=caption,
             cover_image_url=video.get("cover_s3_url"),
         )
-        db.set_tiktok_published(video_id, tiktok_video_id, caption)
-        intro = "🎬 Відео ПОВТОРНО завантажилось у TikTok-чернетки!" if is_resend else "🎬 Відео завантажилось у TikTok-чернетки!"
-        await query.edit_message_text(
-            f"{intro}\n\n"
-            "Відкрий TikTok і натисни «Опублікувати».\n\n"
-            "Коли будеш готовий — можна одразу закинути це відео в Instagram Reels:",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("📸 Запостити в Instagram", callback_data=f"publish_ig:{video_id}")
-            ]]),
-        )
-        # Дублюємо обкладинку й підпис для ЦЬОГО відео — окремими
-        # повідомленнями в той самий чат, що й кнопка. cover_s3_url —
-        # публічний URL, Telegram сам підтягує його без завантаження файлу.
-        target_chat_id = video.get("chat_id") or query.message.chat_id
-        if video.get("cover_s3_url"):
-            try:
-                await context.bot.send_photo(
-                    chat_id=target_chat_id, photo=video["cover_s3_url"], caption="🖼 Обкладинка",
-                    reply_markup=_cover_regen_keyboard(video_id),
-                )
-            except Exception as e:
-                logger.warning(f"Не вдалось надіслати обкладинку: {e}")
-        if caption:
-            await context.bot.send_message(
-                chat_id=target_chat_id,
-                text=f"📋 Підпис для TikTok — натисни щоб скопіювати:\n\n<pre>{html.escape(caption)}</pre>",
-                parse_mode="HTML",
-            )
     except Exception as e:
         logger.error(f"Помилка відправки в TikTok: {e}", exc_info=True)
         await query.edit_message_text(f"❌ Помилка відправки в TikTok: {e}")
+        return
+    db.set_tiktok_published(video_id, tiktok_video_id, caption)
+    intro = "🎬 Відео ПОВТОРНО завантажилось у TikTok-чернетки!" if is_resend else "🎬 Відео завантажилось у TikTok-чернетки!"
+    await _status(
+        query.message,
+        f"{intro}\n\n"
+        "Відкрий TikTok і натисни «Опублікувати».\n\n"
+        "Коли будеш готовий — можна одразу закинути це відео в Instagram Reels:",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("📸 Запостити в Instagram", callback_data=f"publish_ig:{video_id}")
+        ]]),
+    )
+    # Дублюємо обкладинку й підпис для ЦЬОГО відео — окремими
+    # повідомленнями в той самий чат, що й кнопка. cover_s3_url —
+    # публічний URL, Telegram сам підтягує його без завантаження файлу.
+    target_chat_id = video.get("chat_id") or query.message.chat_id
+    if video.get("cover_s3_url"):
+        try:
+            await context.bot.send_photo(
+                chat_id=target_chat_id, photo=video["cover_s3_url"], caption="🖼 Обкладинка",
+                reply_markup=_cover_regen_keyboard(video_id),
+            )
+        except Exception as e:
+            logger.warning(f"Не вдалось надіслати обкладинку: {e}")
+    if caption:
+        await context.bot.send_message(
+            chat_id=target_chat_id,
+            text=f"📋 Підпис для TikTok — натисни щоб скопіювати:\n\n<pre>{html.escape(caption)}</pre>",
+            parse_mode="HTML",
+        )
 
 
 # ── Невдала обробка відео ─────────────────────────────────────────────────────
@@ -1274,8 +1298,8 @@ async def cmd_dm_blast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔎 Перевіряю, кому вже можна написати...")
 
     try:
-        access_token, ig_user_id = get_valid_token_and_user_id()
-        candidates = list_dm_candidates(access_token, ig_user_id)
+        access_token, ig_user_id = await asyncio.to_thread(get_valid_token_and_user_id)
+        candidates = await asyncio.to_thread(list_dm_candidates, access_token, ig_user_id)
     except Exception as e:
         logger.error(f"Помилка отримання списку діалогів Instagram: {e}", exc_info=True)
         await update.message.reply_text(
@@ -1336,7 +1360,7 @@ async def handle_dm_blast_callback(update: Update, context: ContextTypes.DEFAULT
     )
 
     try:
-        access_token, ig_user_id = get_valid_token_and_user_id()
+        access_token, ig_user_id = await asyncio.to_thread(get_valid_token_and_user_id)
         result = await asyncio.to_thread(run_broadcast, access_token, ig_user_id, text, False, 4.0)
     except Exception as e:
         logger.error(f"Помилка розсилки Instagram DM: {e}", exc_info=True)
@@ -1575,6 +1599,18 @@ async def handle_carousel_photos(update: Update, context: ContextTypes.DEFAULT_T
     _album_debounce_jobs[group_id] = job
 
 
+def _to_jpeg(path: str) -> None:
+    """Instagram приймає в каруселі лише JPEG, а файлом можуть прислати PNG чи WebP."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as img:
+        if img.format == "JPEG":
+            return
+        img = ImageOps.exif_transpose(img).convert("RGBA")
+        flat = Image.new("RGB", img.size, (255, 255, 255))
+        flat.paste(img, mask=img.getchannel("A"))
+    flat.save(path, "JPEG", quality=95)
+
+
 async def _finalize_carousel_album(context: ContextTypes.DEFAULT_TYPE):
     """Job callback (запускається через job_queue з chat_id=... — тому
     context.chat_data тут прив'язаний до того самого чату, що й у хендлері
@@ -1615,6 +1651,7 @@ async def _finalize_carousel_album(context: ContextTypes.DEFAULT_TYPE):
             local_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_slide{i}.jpg")
             await file.download_to_drive(local_path)
             try:
+                await asyncio.to_thread(_to_jpeg, local_path)
                 url = await asyncio.to_thread(upload_file, local_path, "carousel")
                 image_urls.append(url)
             finally:
@@ -1836,13 +1873,13 @@ async def handle_montage_callback(update: Update, context: ContextTypes.DEFAULT_
         await q.answer("Закрито")
         await q.edit_message_reply_markup(reply_markup=None)
         return
+    if sess["status"] == "rendering":
+        await q.answer("Монтаж уже триває…")
+        return
     if action == "montage_edit":
         db.update_montage_session(sid, status="editing")
         await q.answer()
         await q.message.reply_text("✏️ Надішли голосове або текст: що змінити (напр. «прибери середню плашку, переходи швидші, додай картку про безпеку»).")
-        return
-    if sess["status"] == "rendering":
-        await q.answer("Монтаж уже триває…")
         return
     if action == "montage_reinst":
         # стара інструкція стирається: наступне голосове/текст стає новою (а не дописується)
@@ -1907,13 +1944,15 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
         files = await asyncio.to_thread(list_folder_videos, sess["folder_id"])
         if not files:
             db.update_montage_session(sid, status="waiting")
-            await status_msg.edit_text(
+            await _status(
+                status_msg, 
                 "📭 У папці ще немає відео. Завантаж кліпи й натисни кнопку знову.",
                 reply_markup=_montage_buttons(sid, with_instruction=bool(sess["instruction"])),
             )
             return
         for n, f in enumerate(files, 1):
-            await status_msg.edit_text(f"📥 Завантажую кліп {n}/{len(files)}...")
+            await _status(
+                status_msg, f"📥 Завантажую кліп {n}/{len(files)}...")
             paths.append(await asyncio.to_thread(drive_download, f["id"], f["name"]))
 
         prev = _json.loads(sess["plan_json"]) if (edit and sess.get("plan_json")) else None
@@ -1948,11 +1987,15 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
                 ]),
                 read_timeout=180, write_timeout=180,
             )
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception as e:       # відео вже надіслано — це не провал монтажу
+            logger.warning(f"Не вдалось прибрати службове повідомлення: {e}")
     except Exception as e:
         logger.exception("Montage: помилка")
         db.update_montage_session(sid, status="waiting")
-        await status_msg.edit_text(
+        await _status(
+                status_msg, 
             f"❌ Монтаж не вдався: {str(e)[:300]}",
             reply_markup=_montage_buttons(sid, with_instruction=bool(sess.get("instruction"))),
         )
@@ -2020,8 +2063,14 @@ async def handle_carousel_schedule_callback(update: Update, context: ContextType
     _, carousel_id_str, time_part = query.data.split(":", 2)
     carousel_id = int(carousel_id_str)
 
+    # швидкий подвійний тап ставив карусель у чергу двічі → два однакові пости
+    carousel = db.get_carousel_by_id(carousel_id)
+    if not carousel or carousel.get("instagram_media_id") or db.is_carousel_queued(carousel_id):
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+
     if time_part == "now":
-        scheduled_at = datetime.now()
+        scheduled_at = datetime.now(ZoneInfo("UTC")).replace(tzinfo=None)
         label = "зараз"
     else:
         h, m = map(int, time_part.split(":"))
@@ -2047,6 +2096,8 @@ async def handle_cancel_carousel_callback(update: Update, context: ContextTypes.
         return
 
     carousel_id = int(query.data.split(":", 1)[1])
+    if db.is_carousel_queued(carousel_id):
+        return                       # уже в черзі — її слайди видаляти не можна
     await _delete_carousel(carousel_id)
     await query.edit_message_text(f"❌ Карусель #{carousel_id} скасовано, слайди видалено.")
 
@@ -2127,7 +2178,9 @@ async def cmd_scan_drive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔍 Перевіряю папку Google Drive...")
 
     try:
-        files = await asyncio.to_thread(list_new_videos)
+        files = [f for f in await asyncio.to_thread(list_all_videos)
+                 if not is_processing(f["id"]) and not db.is_drive_file_seen(f["id"])
+                 and not db.is_filename_known(f["name"], f.get("createdTime"))]
     except Exception as e:
         await update.message.reply_text(f"❌ Помилка доступу до Drive: {e}")
         return
@@ -2143,7 +2196,7 @@ async def cmd_scan_drive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for f in files[:10]:  # максимум 10 кнопок
         size_mb = int(f.get("size", 0)) // (1024 * 1024)
         label = f"🎬 {f['name']} ({size_mb} MB)"
-        buttons.append([InlineKeyboardButton(label, callback_data=f"drive_process:{f['id']}:{f['name']}")])
+        buttons.append([InlineKeyboardButton(label[:64], callback_data=f"drive_process:{f['id']}")])
 
     await update.message.reply_text(
         f"📂 Знайдено {len(files)} нових відео у Google Drive.\nОбери яке обробити:",
@@ -2160,17 +2213,27 @@ async def handle_drive_process_callback(update: Update, context: ContextTypes.DE
     if not is_allowed(update):
         return
 
-    _, file_id, filename = query.data.split(":", 2)
-    msg = await query.edit_message_text(f"📥 Завантажую «{filename}» з Google Drive...")
+    # назва в кнопку не вміщається (ліміт callback_data — 64 байти), беремо її з Drive
+    file_id = query.data.split(":")[1]
+    msg = await query.edit_message_text("📥 Завантажую відео з Google Drive...")
+    if is_processing(file_id):
+        await msg.edit_text("⏳ Це відео вже обробляється.")
+        return
 
+    mark_processing(file_id)
     try:
+        filename = await asyncio.to_thread(drive_file_name, file_id)
         local_path = await asyncio.to_thread(drive_download, file_id, filename)
         db.mark_drive_file(file_id, filename)
     except Exception as e:
+        unmark_processing(file_id)
         await msg.edit_text(f"❌ Помилка завантаження з Drive: {e}")
         return
+    except (asyncio.CancelledError, cancel.Cancelled):
+        unmark_processing(file_id)
+        raise
 
-    await _process_video_file(update, context, msg, local_path, filename)
+    await _process_drive_file(context.application, msg.chat_id, msg, local_path, filename, file_id)
 
 
 @cancellable("Обробка відео", heavy=True)
@@ -2209,6 +2272,13 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         update, context, msg, local_path, original_name,
         source_type="telegram", source_ref=video.file_id,
     )
+
+
+def _youtube_title(text: str, part_label: str = "") -> str:
+    """Назва до 100 символів; номер частини не обрізається (інакше всі частини
+    довгого відео мали б однакову назву)."""
+    text = " ".join((text or "Short").split())
+    return text[:100 - len(part_label)].rstrip() + part_label
 
 
 def _youtube_result_line(yt_video_id: str, publish_at) -> str:
@@ -2255,7 +2325,9 @@ async def _auto_publish_youtube(
     except Exception as e:
         db.clear_youtube_slot(video_id)
         logger.warning(f"YouTube publish failed: {e}", exc_info=True)
-        return f"📺 YouTube: не вдалось опублікувати ({e})\n\n", True
+        return f"📺 YouTube: не вдалось опублікувати ({html.escape(str(e)[:500])})\n\n", True
+    finally:
+        cancel.unseal()          # решту пайплайну знову можна скасувати
 
 
 ERROR_MESSAGE_TTL_SECONDS = 300  # 5 хв
@@ -2307,248 +2379,14 @@ async def _build_overlays(transcript, word_tuples, segments, duration):
 
 
 async def _process_video_file(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    msg,
-    local_path: str,
-    original_name: str = "video.mp4",
-    source_type: str = "telegram",
-    source_ref: str = "",
+    update: Update, context: ContextTypes.DEFAULT_TYPE, msg, local_path: str,
+    original_name: str = "video.mp4", source_type: str = "telegram", source_ref: str = "",
 ):
-    """Спільний пайплайн обробки відео для handle_video і cmd_process_url.
-
-    source_type/source_ref — звідки взяти файл ЗАНОВО, якщо обробка впаде
-    (telegram file_id / drive file_id / url) — записується в failed_videos
-    (див. except нижче), щоб "⚠️ Невдалі відео" → "🔁 Спробувати ще раз"
-    (handle_retry_failed_callback) міг перезавантажити той самий файл
-    (локальний local_path на той момент уже видалено в finally)."""
-    std_path = None
-    no_silence_path = None
-    vertical_path = None
-    ass_paths = []
-    final_video_paths = {}
-    frame_path = None
-    cover_path = None
-    tiktok_caption = None
-    split_cleanup = []
-    hook_overlay = None
-    broll = None
-
-    try:
-        # -1. Відео без звуку — пропускаємо повністю (не обробляємо, нікуди
-        #     не публікуємо). Це НЕ помилка (у "⚠️ Невдалі відео" не
-        #     потрапляє) — обробляються лише відео зі звуковою доріжкою.
-        if not await asyncio.to_thread(has_audio_stream, local_path):
-            db.mark_skipped(original_name, "no_audio")
-            await msg.edit_text(
-                f"⏭ «{original_name}» пропущено — немає звукової доріжки. "
-                "Обробляються лише відео зі звуком."
-            )
-            return
-
-        # 0. Конвертуємо до стандартного H.264/AAC (MOV, HEVC, VFR → mp4 30fps)
-        await msg.edit_text("🔄 Конвертую формат відео...")
-        std_path = await asyncio.to_thread(to_standard_mp4, local_path)
-
-        # 1. Видалення пауз
-        await msg.edit_text("✂️ Видаляю паузи...")
-        no_silence_path = await asyncio.to_thread(remove_silence, std_path)
-
-        # 2. Транскрипція (один виклик Whisper/AAI — рендеримо в кілька
-        #    стилів субтитрів нижче без повторних запитів до платного API)
-        await msg.edit_text("📝 Транскрибую відео...")
-        word_tuples, segments, transcript = await asyncio.to_thread(transcribe_words, no_silence_path)
-
-        # 3. Нормалізація до 9:16
-        await msg.edit_text("📐 Приводжу відео до 9:16...")
-        vertical_path = normalize_vertical(no_silence_path)
-
-        # 4. Burn-in субтитрів — ОКРЕМЕ відео на TikTok і на Instagram (інший
-        #    колір/розмір/позиція тексту), щоб платформи не розпізнали їх як
-        #    дублікат одна одної і не порізали охоплення за crossposting-
-        #    детекцією. Одна транскрипція → 2 рендери (build_ass_for_style),
-        #    без повторного виклику Whisper.
-        if transcript and transcript.strip():
-            # Анімований схема-хук у перші секунди (один рендер на обидві
-            # платформи); при будь-якій помилці просто None — без хука.
-            if HOOK_ANIMATION_ENABLED or BROLL_ENABLED:
-                await msg.edit_text("✨ Малюю анімовані хуки й вставки...")
-                video_duration = await asyncio.to_thread(get_duration, vertical_path)
-                hook_overlay, broll = await _build_overlays(transcript, word_tuples, segments, video_duration)
-            grade_name, color_vf = pick_color_grade()
-            logger.info(f"Колорит відео: {grade_name}")
-            if MOTION_FX_ENABLED:
-                _dur = await asyncio.to_thread(get_duration, vertical_path)
-                _size = await asyncio.to_thread(_probe_resolution, vertical_path)
-                motion_vf = await asyncio.to_thread(build_motion_fx, word_tuples, _dur, _size, hook_overlay, broll)
-                if motion_vf:
-                    color_vf = f"{color_vf},{motion_vf}" if color_vf else motion_vf
-            for platform in ("tiktok", "instagram"):
-                await msg.edit_text(f"🎬 Накладаю субтитри ({platform})...")
-                ass_content = build_ass_for_style(word_tuples, segments, platform)
-                ass_path = save_ass(ass_content)
-                ass_paths.append(ass_path)
-                final_video_paths[platform] = await asyncio.to_thread(burn_subtitles, vertical_path, ass_path, hook_overlay, broll, color_vf)
-        else:
-            await msg.edit_text("🎬 Мовлення не розпізнано — субтитри пропускаю...")
-            final_video_paths["tiktok"] = vertical_path
-            final_video_paths["instagram"] = vertical_path
-
-        # 5. Обкладинка (кадр однаковий незалежно від стилю субтитрів) —
-        #    генерується ОДИН РАЗ на все вихідне відео, навіть якщо нижче
-        #    воно ріжеться на кілька частин (крок 5.5).
-        await msg.edit_text("🖼 Генерую обкладинку...")
-        frame_path = extract_frame(final_video_paths["tiktok"], timestamp=1.5)
-        cover_path = generate_cover(transcript, frame_path)
-
-        # 5.5. Якщо фінальне відео довше VIDEO_SPLIT_THRESHOLD_SECONDS —
-        #      ріжемо на VIDEO_SPLIT_PARTS частин; кожна далі проходить
-        #      кроки 6-9 як самостійне відео (свій S3 upload, свій запис у
-        #      БД, свої кнопки публікації).
-        duration = await asyncio.to_thread(get_duration, final_video_paths["tiktok"])
-        num_parts = math.ceil(duration / VIDEO_SPLIT_TARGET_SECONDS) if duration > VIDEO_SPLIT_THRESHOLD_SECONDS else 1
-        if num_parts > 1:
-            await msg.edit_text(f"✂️ Відео задовге ({int(duration)}с) — ріжу на {num_parts} частини...")
-            tiktok_parts = await asyncio.to_thread(split_video, final_video_paths["tiktok"], num_parts)
-            split_cleanup.extend(tiktok_parts)
-            if final_video_paths["instagram"] != final_video_paths["tiktok"]:
-                instagram_parts = await asyncio.to_thread(split_video, final_video_paths["instagram"], num_parts)
-                split_cleanup.extend(instagram_parts)
-            else:
-                instagram_parts = tiktok_parts
-        else:
-            tiktok_parts = [final_video_paths["tiktok"]]
-            instagram_parts = [final_video_paths["instagram"]]
-
-        # Підпис (GPT) генерується ОДИН РАЗ і використовується для кожної
-        # частини — так само, як і обкладинка.
-        if transcript and transcript.strip():
-            try:
-                tiktok_caption = await asyncio.to_thread(generate_caption, transcript, "tiktok")
-            except Exception as e:
-                logger.warning(f"Caption generation failed: {e}")
-                tiktok_caption = None
-
-        for i in range(num_parts):
-            part_num = i + 1
-            part_label = f" (частина {part_num}/{num_parts})" if num_parts > 1 else ""
-            cover_for_part = add_part_label(cover_path, part_num, num_parts) if num_parts > 1 else cover_path
-            if num_parts > 1:
-                split_cleanup.append(cover_for_part)
-
-            # 6. Завантаження на S3 (відео + обкладинка цієї частини)
-            await msg.edit_text(f"☁️ Завантажую на S3{part_label}...")
-            s3_video_url = upload_file(tiktok_parts[i], prefix="videos")
-            s3_video_url_instagram = (
-                upload_file(instagram_parts[i], prefix="videos")
-                if instagram_parts[i] != tiktok_parts[i]
-                else s3_video_url
-            )
-            s3_cover_url = upload_file(cover_for_part, prefix="covers")
-
-            # 7. Зберігаємо в БД (chat_id/message_id — для нагадувань і
-            #    видалення тимчасових повідомлень пізніше в пайплайні)
-            video_id = db.create_video(
-                original_filename=f"{original_name}{part_label}",
-                s3_url=s3_video_url,
-                s3_url_instagram=s3_video_url_instagram,
-                cover_s3_url=s3_cover_url,
-                transcript=transcript,
-                chat_id=update.effective_chat.id,
-                message_id=msg.message_id,
-            )
-
-            # 8. Надсилаємо обкладинку + підпис окремим повідомленням (code-блок = кнопка Copy)
-            if tiktok_caption:
-                db.set_tiktok_caption_draft(video_id, tiktok_caption)
-
-                # Обкладинка окремим фото
-                try:
-                    with open(cover_for_part, "rb") as img:
-                        await update.message.reply_photo(
-                            photo=img, caption=f"🖼 Обкладинка{part_label}",
-                            reply_markup=_cover_regen_keyboard(video_id),
-                        )
-                except Exception as e:
-                    logger.warning(f"Не вдалось надіслати обкладинку: {e}")
-
-                # Підпис окремим повідомленням у code-блоку → Telegram показує кнопку Copy
-                await update.message.reply_text(
-                    f"📋 Підпис для TikTok{part_label} — натисни щоб скопіювати:\n\n"
-                    f"<pre>{html.escape(tiktok_caption)}</pre>",
-                    parse_mode="HTML",
-                )
-
-            # 8.5. YouTube Shorts — публікується ПОВНІСТЮ АВТОМАТИЧНО (публічно,
-            #      без кнопки), на відміну від TikTok/Instagram. Local-файл ще не
-            #      видалений (cleanup лише у finally нижче) — саме тому цей крок
-            #      МАЄ бути до нього: YouTube API не вміє "pull from URL".
-            await msg.edit_text(f"📺 Публікую в YouTube Shorts{part_label}...")
-            youtube_line, youtube_failed = await _auto_publish_youtube(
-                video_id, tiktok_parts[i], (tiktok_caption or original_name) + part_label, transcript or "",
-                cover_for_part,
-            )
-
-            # 9. TikTok НЕ відправляється автоматично — власник сам тисне кнопку,
-            #    коли захоче (тут одразу, або пізніше зі списку "📋 Неопубліковані
-            #    тіктоки" — handle_publish_tiktok_callback).
-            transcript_line = (
-                f"📝 Транскрипція: <i>{html.escape(transcript[:100])}...</i>\n\n"
-                if transcript and transcript.strip()
-                else "📝 Мовлення не розпізнано (без субтитрів)\n\n"
-            )
-            final_buttons = [
-                [InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")],
-                [InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{video_id}")],
-            ]
-            if youtube_failed:
-                final_buttons.append(
-                    [InlineKeyboardButton("📺 Опублікувати знову в YouTube", callback_data=f"publish_yt:{video_id}")]
-                )
-            final_text = (
-                f"✅ Відео готове{part_label}!\n\n{transcript_line}{youtube_line}"
-                "Тисни кнопку, коли захочеш відправити в TikTok або в рілс:"
-            )
-            if i == 0:
-                await msg.edit_text(final_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_buttons))
-            else:
-                # Перше повідомлення (msg) уже редаговане під частину 1 —
-                # для решти частин потрібні НОВІ повідомлення, інакше кнопки
-                # частини 1 просто зникнуть, перезаписані текстом частини 2.
-                await update.message.reply_text(
-                    final_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_buttons),
-                )
-
-    except Exception as e:
-        logger.error(f"Pipeline error: {e}", exc_info=True)
-        if source_ref:
-            db.log_failed_video(
-                original_name, source_type, source_ref, str(e),
-                chat_id=update.effective_chat.id,
-                message_id=getattr(msg, "message_id", None),
-            )
-            await msg.edit_text(
-                f"❌ Помилка обробки: {e}\n\n"
-                f"Додав у {BTN_FAILED} — можна спробувати ще раз кнопкою "
-                f"(це повідомлення саме зникне за {ERROR_MESSAGE_TTL_SECONDS // 60} хв)."
-            )
-        else:
-            await msg.edit_text(f"❌ Помилка обробки: {e}")
-        _schedule_error_message_deletion(context.job_queue, msg.chat_id, msg.message_id)
-    finally:
-        cleanup_paths = [
-            local_path, no_silence_path, vertical_path, *ass_paths,
-            *final_video_paths.values(), frame_path, cover_path, *split_cleanup,
-        ]
-        for path in cleanup_paths:
-            if not path:
-                continue
-            try:
-                os.remove(path)
-            except Exception:
-                pass
-        cleanup_hook_overlay(hook_overlay)
-        cleanup_broll(broll)
+    """Відео з чату чи за посиланням — той самий пайплайн, що й для Drive."""
+    await _process_drive_file(
+        context.application, update.effective_chat.id, msg, local_path, original_name,
+        source_type=source_type, source_ref=source_ref,
+    )
 
 
 _KYIV_TZ = ZoneInfo("Europe/Kyiv")
@@ -2615,7 +2453,7 @@ async def _instagram_token_refresh_job(context: ContextTypes.DEFAULT_TYPE):
     """Щодня викликає _get_valid_token_and_user_id — оновлює токен за 10 днів
     до закінчення, навіть якщо в Instagram довго нічого не публікували."""
     try:
-        await asyncio.to_thread(get_valid_token_and_user_id)
+        await asyncio.to_thread(get_valid_token_and_user_id, True)
     except Exception as e:
         logger.error(f"Не вдалось оновити Instagram токен: {e}")
         await context.bot.send_message(
@@ -2627,6 +2465,19 @@ async def _instagram_token_refresh_job(context: ContextTypes.DEFAULT_TYPE):
 # ── Google Drive auto-poller ──────────────────────────────────────────────────
 
 DRIVE_POLL_INTERVAL = 120  # секунди між перевірками папки
+
+
+def _is_new_name(f: dict) -> bool:
+    """Телефони повторюють назви (IMG_0001.MOV). Файл з уже відомою назвою вважаємо новим,
+    якщо його завантажено після обробленого тезки. Автоматично беремо лише свіжі (2 доби):
+    давно пропущені не мають раптом піти на YouTube — вони видні в /scan_drive."""
+    if not db.is_filename_known(f["name"]):
+        return True
+    created = f.get("createdTime")
+    if not created or db.is_filename_known(f["name"], created):
+        return False
+    uploaded = datetime.fromisoformat(created[:19]).replace(tzinfo=ZoneInfo("UTC"))
+    return datetime.now(ZoneInfo("UTC")) - uploaded < timedelta(days=2)
 
 
 async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
@@ -2655,7 +2506,7 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
 
         # 2. Вже оброблялось раніше: за Drive ID (стійко до перейменування) або
         # за назвою (відео, оброблені до появи drive_files)
-        if db.is_drive_file_seen(file_id) or db.is_filename_known(filename):
+        if db.is_drive_file_seen(file_id) or not _is_new_name(f):
             logger.debug(f"Drive poller: «{filename}» вже оброблено — пропускаємо")
             continue
 
@@ -2680,8 +2531,12 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
             try:
                 local_path = await asyncio.to_thread(drive_download, file_id, filename)
             except Exception as e:
+                # раз на 2 хв пробувати знову й щоразу писати в чат не будемо — є кнопка повтору
+                db.mark_drive_file(file_id, filename)
+                db.log_failed_video(filename, "drive", file_id, str(e), chat_id=chat_id)
                 unmark_processing(file_id)
-                await msg.edit_text(f"❌ Не вдалось завантажити «{filename}» з Drive: {e}")
+                await _status(msg, f"❌ Не вдалось завантажити «{filename}» з Drive: {e}\n\n"
+                                   f"Спробувати ще раз можна з «{BTN_FAILED}».")
                 return
 
             db.mark_drive_file(file_id, filename)
@@ -2723,35 +2578,46 @@ async def _process_drive_file(
     split_cleanup = []
     hook_overlay = None
     broll = None
+    # запис «в обробці»: якщо бот перезапуститься, відео опиниться в «Невдалих», а не зникне
+    journal_id = db.begin_processing(filename, source_type, source_ref, chat_id,
+                                     getattr(msg, "message_id", None)) if source_ref else None
+
+    def journal_done():
+        nonlocal journal_id
+        if journal_id:
+            db.resolve_failed_video(journal_id)
+            journal_id = None
 
     try:
         # Відео без звуку — пропускаємо повністю, див. коментар у
         # _process_video_file вище.
         if not await asyncio.to_thread(has_audio_stream, local_path):
             db.mark_skipped(filename, "no_audio")
-            await msg.edit_text(
+            journal_done()
+            await _status(
+                msg,
                 f"⏭ «{filename}» пропущено — немає звукової доріжки. "
                 "Обробляються лише відео зі звуком."
             )
             return
 
-        await msg.edit_text(f"🔄 «{filename}» — конвертую формат...")
+        await _status(msg, f"🔄 «{filename}» — конвертую формат...")
         std_path = await asyncio.to_thread(to_standard_mp4, local_path)
 
-        await msg.edit_text(f"✂️ «{filename}» — видаляю паузи...")
+        await _status(msg, f"✂️ «{filename}» — видаляю паузи...")
         no_silence_path = await asyncio.to_thread(remove_silence, std_path)
 
-        await msg.edit_text(f"📝 «{filename}» — транскрибую...")
+        await _status(msg, f"📝 «{filename}» — транскрибую...")
         word_tuples, segments, transcript = await asyncio.to_thread(transcribe_words, no_silence_path)
 
-        await msg.edit_text(f"📐 «{filename}» — приводжу до 9:16...")
+        await _status(msg, f"📐 «{filename}» — приводжу до 9:16...")
         vertical_path = await asyncio.to_thread(normalize_vertical, no_silence_path)
 
         # Окреме відео на TikTok і на Instagram (інший стиль субтитрів) —
         # див. коментар у _process_video_file вище.
         if transcript and transcript.strip():
             if HOOK_ANIMATION_ENABLED or BROLL_ENABLED:
-                await msg.edit_text(f"✨ «{filename}» — малюю анімовані хуки й вставки...")
+                await _status(msg, f"✨ «{filename}» — малюю анімовані хуки й вставки...")
                 video_duration = await asyncio.to_thread(get_duration, vertical_path)
                 hook_overlay, broll = await _build_overlays(transcript, word_tuples, segments, video_duration)
             grade_name, color_vf = pick_color_grade()
@@ -2763,7 +2629,7 @@ async def _process_drive_file(
                 if motion_vf:
                     color_vf = f"{color_vf},{motion_vf}" if color_vf else motion_vf
             for platform in ("tiktok", "instagram"):
-                await msg.edit_text(f"🎬 «{filename}» — накладаю субтитри ({platform})...")
+                await _status(msg, f"🎬 «{filename}» — накладаю субтитри ({platform})...")
                 ass_content = build_ass_for_style(word_tuples, segments, platform)
                 ass_path = await asyncio.to_thread(save_ass, ass_content)
                 ass_paths.append(ass_path)
@@ -2772,7 +2638,7 @@ async def _process_drive_file(
             final_video_paths["tiktok"] = vertical_path
             final_video_paths["instagram"] = vertical_path
 
-        await msg.edit_text(f"🖼 «{filename}» — генерую обкладинку...")
+        await _status(msg, f"🖼 «{filename}» — генерую обкладинку...")
         frame_path = await asyncio.to_thread(extract_frame, final_video_paths["tiktok"], 1.5)
         cover_path = await asyncio.to_thread(generate_cover, transcript, frame_path)
 
@@ -2781,7 +2647,7 @@ async def _process_drive_file(
         duration = await asyncio.to_thread(get_duration, final_video_paths["tiktok"])
         num_parts = math.ceil(duration / VIDEO_SPLIT_TARGET_SECONDS) if duration > VIDEO_SPLIT_THRESHOLD_SECONDS else 1
         if num_parts > 1:
-            await msg.edit_text(f"✂️ «{filename}» — відео задовге ({int(duration)}с), ріжу на {num_parts} частини...")
+            await _status(msg, f"✂️ «{filename}» — відео задовге ({int(duration)}с), ріжу на {num_parts} частини...")
             tiktok_parts = await asyncio.to_thread(split_video, final_video_paths["tiktok"], num_parts)
             split_cleanup.extend(tiktok_parts)
             if final_video_paths["instagram"] != final_video_paths["tiktok"]:
@@ -2811,7 +2677,7 @@ async def _process_drive_file(
             if num_parts > 1:
                 split_cleanup.append(cover_for_part)
 
-            await msg.edit_text(f"☁️ «{filename}»{part_label} — завантажую на S3...")
+            await _status(msg, f"☁️ «{filename}»{part_label} — завантажую на S3...")
             s3_video_url = await asyncio.to_thread(upload_file, tiktok_parts[i], "videos")
             s3_video_url_instagram = (
                 await asyncio.to_thread(upload_file, instagram_parts[i], "videos")
@@ -2829,6 +2695,8 @@ async def _process_drive_file(
                 chat_id=chat_id,
                 message_id=msg.message_id,
             )
+            if part_num == num_parts:
+                journal_done()       # усе збережено: повтор обробки створив би дублі
 
             # Підпис + обкладинка
             if tiktok_caption:
@@ -2843,18 +2711,21 @@ async def _process_drive_file(
                 except Exception as e:
                     logger.warning(f"Не вдалось надіслати обкладинку: {e}")
 
-                await app.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"📋 Підпис для TikTok{part_label} — натисни щоб скопіювати:\n\n"
-                         f"<pre>{html.escape(tiktok_caption)}</pre>",
-                    parse_mode="HTML",
-                )
+                try:
+                    await app.bot.send_message(
+                        chat_id=chat_id,
+                        text=f"📋 Підпис для TikTok{part_label} — натисни щоб скопіювати:\n\n"
+                             f"<pre>{html.escape(tiktok_caption)}</pre>",
+                        parse_mode="HTML",
+                    )
+                except Exception as e:
+                    logger.warning(f"Не вдалось надіслати підпис: {e}")
 
             # YouTube Shorts — повністю автоматично, публічно, без кнопки. Див.
             # коментар у _auto_publish_youtube (main.py) вище.
-            await msg.edit_text(f"📺 «{filename}»{part_label} — публікую в YouTube Shorts...")
+            await _status(msg, f"📺 «{filename}»{part_label} — публікую в YouTube Shorts...")
             youtube_line, youtube_failed = await _auto_publish_youtube(
-                video_id, tiktok_parts[i], (tiktok_caption or filename) + part_label, transcript or "",
+                video_id, tiktok_parts[i], _youtube_title(tiktok_caption or filename, part_label), transcript or "",
                 cover_for_part,
             )
 
@@ -2873,31 +2744,37 @@ async def _process_drive_file(
                 f"✅ «{html.escape(filename)}»{part_label} готове!\n\n{transcript_line}{youtube_line}"
                 "Тисни кнопку, коли захочеш відправити в TikTok або в рілс:"
             )
-            if i == 0:
-                await msg.edit_text(final_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_buttons))
-            else:
-                # Перше повідомлення (msg) уже редаговане під частину 1 —
-                # для решти частин потрібні НОВІ повідомлення (msg.edit_text
-                # перезаписав би кнопки частини 1).
-                await app.bot.send_message(
-                    chat_id=chat_id, text=final_text, parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(final_buttons),
-                )
+            # Частина 1 редагує msg; решті потрібні НОВІ повідомлення, інакше кнопки
+            # частини 1 зникнуть. Нове шлемо й тоді, коли редагування не вдалось.
+            markup = InlineKeyboardMarkup(final_buttons)
+            if i > 0 or not await _status(msg, final_text, parse_mode="HTML", reply_markup=markup):
+                try:
+                    await app.bot.send_message(
+                        chat_id=chat_id, text=final_text, parse_mode="HTML", reply_markup=markup,
+                    )
+                except Exception as e:      # відео вже збережене й доступне зі списків
+                    logger.error(f"Не вдалось надіслати результат: {e}")
 
+    except (asyncio.CancelledError, cancel.Cancelled):
+        if cancel.is_requested():    # скасував користувач; вимкнення бота лишає запис для повтору
+            journal_done()
+        raise
     except Exception as e:
         logger.error(f"Drive pipeline error: {e}", exc_info=True)
+        journal_done()
         if source_ref:
             db.log_failed_video(
                 filename, source_type, source_ref, str(e),
                 chat_id=chat_id, message_id=getattr(msg, "message_id", None),
             )
-            await msg.edit_text(
+            await _status(
+                msg,
                 f"❌ Помилка обробки «{filename}»: {e}\n\n"
                 f"Додав у {BTN_FAILED} — можна спробувати ще раз кнопкою "
                 f"(це повідомлення саме зникне за {ERROR_MESSAGE_TTL_SECONDS // 60} хв)."
             )
         else:
-            await msg.edit_text(f"❌ Помилка обробки «{filename}»: {e}")
+            await _status(msg, f"❌ Помилка обробки «{filename}»: {e}")
         _schedule_error_message_deletion(app.job_queue, msg.chat_id, msg.message_id)
     finally:
         unmark_processing(file_id)
@@ -2922,7 +2799,7 @@ async def _on_error(update, context: ContextTypes.DEFAULT_TYPE):
     """Мережеві збої Telegram — одним рядком (без простирадла трейсбеку); решта — з трейсом."""
     from telegram.error import NetworkError, TimedOut
     err = context.error
-    if isinstance(err, (TimedOut, NetworkError)):
+    if isinstance(err, (TimedOut, NetworkError)) and not isinstance(err, TgBadRequest):
         logger.warning(f"Telegram недоступний: {err}")
         return
     logger.error("Необроблена помилка в хендлері", exc_info=err)
@@ -2969,6 +2846,17 @@ async def _post_init(app: Application):
             )
     except Exception as e:
         logger.warning(f"Не вдалось скинути перервані монтажі: {e}")
+    try:
+        for f in db.release_interrupted():
+            await app.bot.send_message(
+                f.get("chat_id") or TELEGRAM_ALLOWED_USER_ID,
+                f"⚠️ Бот перезапустився посеред обробки «{f['original_filename']}». Відео не загубилось, "
+                "можна обробити його знову.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔁 Обробити знову", callback_data=f"retry_failed:{f['id']}")]]),
+            )
+    except Exception as e:
+        logger.warning(f"Не вдалось повідомити про перервану обробку: {e}")
 
 
 def main():

@@ -1,7 +1,8 @@
 import os
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 # DB_PATH задається через env (Railway Volume mount path, напр. /data/socials.db),
 # щоб база не зникала при кожному редеплої. Без env — локальний файл поруч з кодом.
@@ -246,7 +247,6 @@ def _migrate(conn):
 
 def save_tiktok_tokens(open_id: str, access_token: str, refresh_token: str, expires_in: int):
     """Зберігає (перезаписує) токени TikTok, отримані через OAuth. Один рядок — один оператор."""
-    from datetime import timedelta
     expires_at = (datetime.now() + timedelta(seconds=expires_in)).isoformat()
     with get_conn() as conn:
         conn.execute(
@@ -274,7 +274,6 @@ def get_tiktok_tokens() -> Optional[dict]:
 
 def save_instagram_tokens(ig_user_id: str, access_token: str, expires_in: int):
     """Зберігає (перезаписує) long-lived токен Instagram. Один рядок — один оператор."""
-    from datetime import timedelta
     expires_at = (datetime.now() + timedelta(seconds=expires_in)).isoformat()
     with get_conn() as conn:
         conn.execute(
@@ -306,7 +305,6 @@ def save_youtube_tokens(access_token: str, refresh_token: str, expires_in: int):
     оновленні access_token (publishers/youtube.py:get_valid_access_token),
     зберігаємо старий, а не NULL (ON CONFLICT SET лишає значення без COALESCE
     інакше перезаписав би на NULL)."""
-    from datetime import timedelta
     expires_at = (datetime.now() + timedelta(seconds=expires_in)).isoformat()
     with get_conn() as conn:
         conn.execute(
@@ -406,8 +404,6 @@ def reserve_youtube_slot(video_id: int, interval_minutes: int):
     BEGIN IMMEDIATE — щоб два відео, що обробляються одночасно, не отримали
     той самий слот.
     """
-    from datetime import timedelta, timezone
-
     now = datetime.now(timezone.utc).replace(microsecond=0)
     conn = get_conn()
     try:
@@ -551,6 +547,15 @@ def match_tiktok_public_video(
         )
 
 
+def get_matched_tiktok_ids() -> set:
+    """Публічні TikTok-відео, вже зіставлені з якимось записом (з усієї бази)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT tiktok_public_video_id AS v FROM videos WHERE tiktok_public_video_id IS NOT NULL"
+        ).fetchall()
+    return {r["v"] for r in rows}
+
+
 def get_video_by_id(video_id: int) -> Optional[dict]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone()
@@ -615,6 +620,23 @@ def enqueue_carousel(carousel_id: int, scheduled_at: datetime):
             "INSERT INTO publish_queue (carousel_id, platform, scheduled_at) VALUES (?, 'instagram_carousel', ?)",
             (carousel_id, scheduled_at.isoformat()),
         )
+
+
+def get_scheduled_queue() -> list:
+    """Усі ще не опубліковані записи черги, зокрема з майбутнім часом — для /queue
+    (get_pending_queue повертає лише ті, чий час уже настав)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM publish_queue WHERE status='pending' ORDER BY datetime(scheduled_at)"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def is_carousel_queued(carousel_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM publish_queue WHERE carousel_id=? AND status='pending'", (carousel_id,)
+        ).fetchone() is not None
 
 
 def get_pending_queue():
@@ -731,6 +753,7 @@ def get_youtube_failed_videos(limit: int = 15, offset: int = 0) -> list:
         rows = conn.execute("""
             SELECT * FROM videos
             WHERE youtube_video_id IS NULL
+              AND files_deleted_at IS NULL
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
         """, (limit, offset)).fetchall()
@@ -808,23 +831,24 @@ def get_dmed_igsids() -> set:
     return {r["igsid"] for r in rows}
 
 
-def is_filename_known(filename: str) -> bool:
-    """Повертає True, якщо файл з такою назвою вже або оброблено (videos),
+def is_filename_known(filename: str, uploaded_at: str = None) -> bool:
+    """uploaded_at (createdTime з Drive): якщо файл завантажено ПІСЛЯ останнього запису
+    з такою назвою — це інше відео з однаковою назвою, а не вже оброблене.
+
+    Повертає True, якщо файл з такою назвою вже або оброблено (videos),
     або свідомо пропущено (skipped_videos, напр. немає звуку) — щоб Drive-
     поллер не намагався розпізнати/пропустити той самий файл знову на
     кожному наступному циклі опитування (main.py:_drive_poll_job)."""
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id FROM videos WHERE original_filename = ? LIMIT 1",
-            (filename,),
-        ).fetchone()
-        if row:
-            return True
-        row = conn.execute(
-            "SELECT id FROM skipped_videos WHERE original_filename = ? LIMIT 1",
-            (filename,),
-        ).fetchone()
-    return row is not None
+        last = conn.execute(
+            """SELECT MAX(t) AS t FROM (
+                   SELECT created_at AS t FROM videos WHERE original_filename = ?
+                   UNION ALL SELECT skipped_at FROM skipped_videos WHERE original_filename = ?)""",
+            (filename, filename),
+        ).fetchone()["t"]
+    if not last:
+        return False
+    return not (uploaded_at and uploaded_at[:19].replace("T", " ") > last)
 
 
 def mark_skipped(filename: str, reason: str):
@@ -856,12 +880,18 @@ def mark_drive_file(file_id: str, name: str):
         )
 
 
+def _kyiv_midnight_utc() -> str:
+    """Початок сьогоднішнього дня за Києвом, в UTC (як зберігає SQLite)."""
+    midnight = datetime.now(ZoneInfo("Europe/Kyiv")).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def count_tiktoks_today() -> int:
     with get_conn() as conn:
         row = conn.execute("""
             SELECT COUNT(*) as cnt FROM videos
-            WHERE date(tiktok_published_at) = date('now')
-        """).fetchone()
+            WHERE tiktok_published_at >= ?
+        """, (_kyiv_midnight_utc(),)).fetchone()
     return row["cnt"]
 
 
@@ -869,8 +899,8 @@ def count_reels_today() -> int:
     with get_conn() as conn:
         row = conn.execute("""
             SELECT COUNT(*) as cnt FROM videos
-            WHERE date(instagram_published_at) = date('now')
-        """).fetchone()
+            WHERE instagram_published_at >= ?
+        """, (_kyiv_midnight_utc(),)).fetchone()
     return row["cnt"]
 
 
@@ -892,6 +922,25 @@ def log_failed_video(
             (original_filename, source_type, source_ref, str(error)[:500], chat_id, message_id),
         )
         return cur.lastrowid
+
+
+def begin_processing(original_filename: str, source_type: str, source_ref: str,
+                     chat_id: int = None, message_id: int = None) -> int:
+    """Запис «в обробці» (resolved=2). Якщо бот перезапуститься посеред роботи, він
+    перетвориться на звичайний «невдалий» (release_interrupted) і відео не загубиться."""
+    fid = log_failed_video(original_filename, source_type, source_ref,
+                           "Обробку перервав перезапуск бота", chat_id, message_id)
+    with get_conn() as conn:
+        conn.execute("UPDATE failed_videos SET resolved=2 WHERE id=?", (fid,))
+    return fid
+
+
+def release_interrupted() -> list:
+    """Викликати на старті: усе, що «в обробці», вже мертве → у «Невдалі відео»."""
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM failed_videos WHERE resolved=2")]
+        conn.execute("UPDATE failed_videos SET resolved=0 WHERE resolved=2")
+    return rows
 
 
 def get_failed_videos(limit: int = 15, offset: int = 0) -> list:

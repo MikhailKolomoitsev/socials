@@ -12,7 +12,10 @@ import time
 
 import json
 
+import requests
+
 import db
+from config import TELEGRAM_ALLOWED_USER_ID, TELEGRAM_BOT_TOKEN
 from pipeline.caption_generator import generate_caption
 from pipeline.media_cleanup import cleanup_after_reel
 from publishers.instagram import publish_reel, publish_carousel
@@ -49,6 +52,22 @@ def _process_queue():
         except Exception as e:
             logger.error(f"Помилка публікації queue #{item['id']}: {e}")
             db.mark_queue_failed(item["id"])
+            _notify_failed(item, e)
+
+
+def _notify_failed(item: dict, error: Exception):
+    """Потік черги не має доступу до бота, тож пишемо напряму в Bot API: інакше
+    запланована карусель, що впала, зникала б без жодного повідомлення."""
+    payload = {"chat_id": TELEGRAM_ALLOWED_USER_ID,
+               "text": f"❌ Запланована публікація в Instagram не вдалась: {str(error)[:500]}"}
+    if item.get("carousel_id"):
+        payload["text"] += f"\n\nКарусель #{item['carousel_id']}, слайди й підпис збережені."
+        payload["reply_markup"] = {"inline_keyboard": [[
+            {"text": "🔁 Спробувати ще раз", "callback_data": f"schedule_carousel:{item['carousel_id']}:now"}]]}
+    try:
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=payload, timeout=30)
+    except Exception as e:
+        logger.error(f"Не вдалось повідомити про помилку публікації: {type(e).__name__}")   # без URL — там токен
 
 
 def _publish_instagram(item: dict):

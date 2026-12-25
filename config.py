@@ -1,4 +1,5 @@
 import os
+import secrets
 from dotenv import load_dotenv
 
 load_dotenv()                              # .env — продакшн/базові значення
@@ -41,8 +42,9 @@ TIKTOK_REDIRECT_URI = os.getenv("TIKTOK_REDIRECT_URI")  # напр. https://<rai
 # Секрет, що захищає /auth/tiktok/login від сторонніх — тільки оператор знає це значення
 ADMIN_SECRET = os.getenv("ADMIN_SECRET")
 
-# Ключ для підпису Flask-сесії (потрібен для state у OAuth-флоу)
-FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")
+# Ключ для підпису Flask-сесії (потрібен для state у OAuth-флоу). Без env — випадковий:
+# відомий усім дефолт дозволив би підробити state і підключити чужий акаунт.
+FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
 
 # Instagram (старий статичний токен — fallback, поки OAuth не пройдено)
 INSTAGRAM_ACCESS_TOKEN = os.getenv("INSTAGRAM_ACCESS_TOKEN")

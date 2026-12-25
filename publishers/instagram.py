@@ -12,6 +12,7 @@
 """
 
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -32,7 +33,32 @@ GRAPH_URL = "https://graph.instagram.com/v23.0"
 TOKEN_REFRESH_BEFORE_EXPIRY = timedelta(days=10)
 
 
-def _get_valid_token_and_user_id():
+def _redact(text: str) -> str:
+    return re.sub(r"(access_token|client_secret)=[^&\s'\")]+", r"\1=***", text)
+
+
+def call_api(method: str, url: str, **kwargs) -> dict:
+    """Запит до Graph API. Токен іде в URL, тому стандартні помилки requests показали б
+    його в чаті й логах — ховаємо його, а натомість показуємо причину від Meta."""
+    try:
+        resp = requests.request(method, url, **kwargs)
+    except requests.exceptions.RequestException as e:
+        raise type(e)(_redact(str(e))) from None
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.status_code >= 400 or "error" in data:
+        err = data.get("error")
+        if isinstance(err, dict):
+            reason = err.get("error_user_msg") or err.get("message") or str(err)
+        else:
+            reason = str(err or resp.text[:300])
+        raise RuntimeError(f"Instagram API {resp.status_code}: {_redact(reason)}")
+    return data
+
+
+def _get_valid_token_and_user_id(strict: bool = False):
     """
     Повертає (access_token, ig_user_id).
 
@@ -59,20 +85,20 @@ def _get_valid_token_and_user_id():
     # Оновлюємо ЗАЗДАЛЕГІДЬ: Instagram дозволяє refresh лише поки токен ще
     # валідний — після закінчення (60 днів) refresh повертає code 190 і
     # лишається тільки пройти /auth/instagram/login заново.
-    resp = requests.get(
-        "https://graph.instagram.com/refresh_access_token",
-        params={
-            "grant_type": "ig_refresh_token",
-            "access_token": tokens["access_token"],
-        },
-        timeout=15,
-    )
-    data = resp.json()
-    if "access_token" not in data:
-        raise RuntimeError(
-            f"Не вдалось оновити Instagram токен (можливо протух >60 днів, "
-            f"потрібно пройти /auth/instagram/login заново): {data}"
+    try:
+        data = call_api(
+            "GET", "https://graph.instagram.com/refresh_access_token",
+            params={"grant_type": "ig_refresh_token", "access_token": tokens["access_token"]},
+            timeout=15,
         )
+    except Exception as e:
+        if datetime.now() < expires_at and not strict:      # старий токен ще живий — збій оновлення не зриває публікацію
+            logger.warning(f"Instagram токен поки не оновився, працюю зі старим: {e}")
+            return tokens["access_token"], tokens["ig_user_id"]
+        raise RuntimeError(
+            f"Не вдалось оновити Instagram токен (протух, потрібно пройти "
+            f"/auth/instagram/login заново): {e}"
+        ) from None
 
     db.save_instagram_tokens(
         ig_user_id=tokens["ig_user_id"],
@@ -82,11 +108,14 @@ def _get_valid_token_and_user_id():
     return data["access_token"], tokens["ig_user_id"]
 
 
-def get_valid_token_and_user_id():
-    """Публічна обгортка над _get_valid_token_and_user_id() — для повторного
+def get_valid_token_and_user_id(strict: bool = False):
+    """strict=True — невдале оновлення токена є помилкою, навіть якщо старий ще живий
+    (для щоденної перевірки, щоб попередити заздалегідь).
+
+    Публічна обгортка над _get_valid_token_and_user_id() — для повторного
     використання тієї самої логіки токенів (DB + auto-refresh) з інших
     модулів (напр. publishers/instagram_dm.py), без дублювання коду."""
-    return _get_valid_token_and_user_id()
+    return _get_valid_token_and_user_id(strict)
 
 
 def test_connection(image_url: str = "https://picsum.photos/1080/1920") -> dict:
@@ -114,13 +143,12 @@ def test_connection(image_url: str = "https://picsum.photos/1080/1920") -> dict:
     """
     access_token, ig_user_id = _get_valid_token_and_user_id()
 
-    resp = requests.post(
+    data = call_api(
+        "POST",
         f"{GRAPH_URL}/{ig_user_id}/media",
         params={"image_url": image_url, "access_token": access_token},
         timeout=30,
     )
-    resp.raise_for_status()
-    data = resp.json()
     if "id" not in data:
         raise RuntimeError(f"Instagram test container error: {data}")
 
@@ -145,7 +173,7 @@ def publish_reel(video_url: str, caption: str, cover_url: str = None) -> str:
     access_token, ig_user_id = _get_valid_token_and_user_id()
     container_id = _create_container(ig_user_id, access_token, video_url, caption, cover_url)
     _wait_for_container(container_id, access_token)
-    cancel.check()          # останній момент, коли ще можна не публікувати
+    cancel.seal()           # останній момент, коли ще можна не публікувати
     return _publish_container(ig_user_id, access_token, container_id)
 
 
@@ -178,13 +206,14 @@ def publish_carousel(image_urls: list, caption: str) -> str:
 
     container_id = _create_carousel_container(ig_user_id, access_token, child_ids, caption)
     _wait_for_container(container_id, access_token)
-    cancel.check()          # останній момент, коли ще можна не публікувати
+    cancel.seal()           # останній момент, коли ще можна не публікувати
     return _publish_container(ig_user_id, access_token, container_id)
 
 
 def _create_carousel_item(ig_user_id, access_token: str, image_url: str) -> str:
     """Крок 1 (на кожен слайд): окремий IMAGE-контейнер з is_carousel_item=true."""
-    resp = requests.post(
+    data = call_api(
+        "POST",
         f"{GRAPH_URL}/{ig_user_id}/media",
         params={
             "image_url": image_url,
@@ -193,8 +222,6 @@ def _create_carousel_item(ig_user_id, access_token: str, image_url: str) -> str:
         },
         timeout=30,
     )
-    resp.raise_for_status()
-    data = resp.json()
     if "id" not in data:
         raise RuntimeError(f"Instagram carousel item error: {data}")
     return data["id"]
@@ -202,7 +229,8 @@ def _create_carousel_item(ig_user_id, access_token: str, image_url: str) -> str:
 
 def _create_carousel_container(ig_user_id, access_token: str, child_ids: list, caption: str) -> str:
     """Крок 2: батьківський CAROUSEL-контейнер, що обʼєднує всі слайди."""
-    resp = requests.post(
+    data = call_api(
+        "POST",
         f"{GRAPH_URL}/{ig_user_id}/media",
         params={
             "media_type": "CAROUSEL",
@@ -212,8 +240,6 @@ def _create_carousel_container(ig_user_id, access_token: str, child_ids: list, c
         },
         timeout=30,
     )
-    resp.raise_for_status()
-    data = resp.json()
     if "id" not in data:
         raise RuntimeError(f"Instagram carousel container error: {data}")
     return data["id"]
@@ -232,13 +258,12 @@ def _create_container(ig_user_id, access_token: str, video_url: str, caption: st
     if cover_url:
         params["cover_url"] = cover_url
 
-    resp = requests.post(
+    data = call_api(
+        "POST",
         f"{GRAPH_URL}/{ig_user_id}/media",
         params=params,
         timeout=30,
     )
-    resp.raise_for_status()
-    data = resp.json()
 
     if "id" not in data:
         raise RuntimeError(f"Instagram container error: {data}")
@@ -254,7 +279,8 @@ def _wait_for_container(container_id: str, access_token: str, max_retries: int =
     network_errors = 0
     for attempt in range(max_retries):
         try:
-            resp = requests.get(
+            data = call_api(
+                "GET",
                 f"{GRAPH_URL}/{container_id}",
                 params={
                     "fields": "status_code,status",
@@ -271,8 +297,6 @@ def _wait_for_container(container_id: str, access_token: str, max_retries: int =
             cancel.sleep(15)
             continue
         network_errors = 0
-        resp.raise_for_status()
-        data = resp.json()
         status = data.get("status_code")
         logger.info(f"Instagram container {container_id}: {status} (спроба {attempt + 1}/{max_retries})")
 
@@ -298,16 +322,15 @@ def adapt_caption_for_instagram(tiktok_caption: str) -> str:
 
 def _publish_container(ig_user_id, access_token: str, container_id: str) -> str:
     """Крок 2: Публікуємо готовий container."""
-    resp = requests.post(
+    data = call_api(
+        "POST",
         f"{GRAPH_URL}/{ig_user_id}/media_publish",
         params={
             "creation_id": container_id,
             "access_token": access_token,
         },
-        timeout=15,
+        timeout=90,
     )
-    resp.raise_for_status()
-    data = resp.json()
 
     if "id" not in data:
         raise RuntimeError(f"Instagram publish error: {data}")

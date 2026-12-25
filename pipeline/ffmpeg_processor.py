@@ -43,6 +43,7 @@ def to_standard_mp4(input_path: str) -> str:
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        "-pix_fmt", "yuv420p",           # iPhone HDR — 10 біт, його не приймають соцмережі
         "-c:a", "aac", "-b:a", "128k",
         "-r", "30",
         "-movflags", "+faststart",
@@ -169,10 +170,23 @@ def _detect_silence(path: str, threshold_db: float, min_duration: float) -> list
     result = cancel.run(cmd, capture_output=True, text=True)
     stderr = result.stderr
 
-    starts = [float(m) for m in re.findall(r"silence_start:\s*([\d.]+)", stderr)]
-    ends = [float(m) for m in re.findall(r"silence_end:\s*([\d.]+)", stderr)]
+    return _parse_silence(stderr)
 
-    return list(zip(starts, ends))
+
+def _parse_silence(stderr: str) -> list:
+    """Пари start/end по порядку. silence_start на початку файлу буває від'ємним
+    (-0.02), а тиша в самому кінці — без silence_end: раніше через це пари зсувались
+    і шматки відео дублювались."""
+    out, start = [], None
+    for kind, val in re.findall(r"silence_(start|end):\s*(-?[\d.]+)", stderr):
+        if kind == "start":
+            start = max(0.0, float(val))
+        elif start is not None:
+            out.append((start, float(val)))
+            start = None
+    if start is not None:
+        out.append((start, float("inf")))
+    return out
 
 
 def _invert_intervals(silence: list, duration: float) -> list:

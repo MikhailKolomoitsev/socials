@@ -14,6 +14,7 @@ from datetime import date
 from urllib.parse import urlencode
 
 import requests
+from markupsafe import escape
 from flask import Flask, render_template, request, redirect, session, abort
 
 import db
@@ -102,8 +103,8 @@ def tiktok_callback():
     error = request.args.get("error")
     if error:
         return (
-            f"❌ TikTok відхилив авторизацію: {error} — "
-            f"{request.args.get('error_description', '')}",
+            f"❌ TikTok відхилив авторизацію: {escape(error)} — "
+            f"{escape(request.args.get('error_description', ''))}",
             400,
         )
 
@@ -180,8 +181,8 @@ def instagram_callback():
     error = request.args.get("error")
     if error:
         return (
-            f"❌ Instagram відхилив авторизацію: {error} — "
-            f"{request.args.get('error_description', '')}",
+            f"❌ Instagram відхилив авторизацію: {escape(error)} — "
+            f"{escape(request.args.get('error_description', ''))}",
             400,
         )
 
@@ -292,7 +293,7 @@ def youtube_login():
 def youtube_callback():
     error = request.args.get("error")
     if error:
-        return (f"❌ Google відхилив авторизацію: {error}", 400)
+        return (f"❌ Google відхилив авторизацію: {escape(error)}", 400)
 
     code = request.args.get("code")
     state = request.args.get("state")

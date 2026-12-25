@@ -17,8 +17,10 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 
+from pipeline import cancel
 from config import TMP_DIR, GOOGLE_SA_JSON, GOOGLE_DRIVE_FOLDER_ID
 
 logger = logging.getLogger(__name__)
@@ -104,6 +106,11 @@ def list_folder_videos(folder_id: str) -> list[dict]:
     return res.get("files", [])
 
 
+def get_file_name(file_id: str) -> str:
+    return _build_service().files().get(
+        fileId=file_id, fields="name", supportsAllDrives=True).execute()["name"]
+
+
 def download_file(file_id: str, filename: str = None) -> str:
     """
     Завантажує файл з Drive по file_id → повертає шлях до локального mp4.
@@ -114,13 +121,20 @@ def download_file(file_id: str, filename: str = None) -> str:
     from googleapiclient.http import MediaIoBaseDownload
 
     request = service.files().get_media(fileId=file_id)
-    local_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_{filename or 'video.mp4'}")
+    # на Drive у назві може бути «/», а на диску це вже інша папка
+    safe = re.sub(r"[/\\\x00-\x1f]", "_", filename or "video.mp4")[-80:]
+    local_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_{safe}")
 
-    with open(local_path, "wb") as fh:
-        downloader = MediaIoBaseDownload(fh, request, chunksize=8 * 1024 * 1024)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
+    try:
+        with open(local_path, "wb") as fh:
+            downloader = MediaIoBaseDownload(fh, request, chunksize=8 * 1024 * 1024)
+            done = False
+            while not done:
+                cancel.check()
+                _, done = downloader.next_chunk()
+    except BaseException:
+        os.remove(local_path)            # недокачаний файл не лишаємо на диску
+        raise
 
     logger.info(f"Drive: завантажено {filename or file_id} → {local_path}")
     return local_path

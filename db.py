@@ -180,9 +180,8 @@ def _migrate(conn):
     add_column_if_missing("publish_queue", "carousel_id", "carousel_id INTEGER")
     add_column_if_missing("montage_sessions", "voiceover", "voiceover TEXT")
 
-    # Окреме відео (інший стиль субтитрів) для Instagram — щоб платформи не
-    # розпізнавали TikTok- і Instagram-версію як дублікат одна одної і не
-    # різали охоплення. s3_url лишається TikTok-варіантом (як і раніше).
+    # Лише для старих записів: колись для Instagram рендерили окреме відео.
+    # Тепер відео одне (s3_url), а тут NULL.
     add_column_if_missing("videos", "s3_url_instagram", "s3_url_instagram TEXT")
 
     # Коли відеофайли (s3_url / s3_url_instagram) видалені зі сховища після
@@ -338,11 +337,7 @@ def create_video(
     chat_id: int = None,
     message_id: int = None,
 ) -> int:
-    """s3_url — відео зі стилем субтитрів "tiktok" (як і раніше).
-    s3_url_instagram — те саме відео, але з іншим стилем субтитрів
-    (колір/розмір/позиція), щоб Instagram не розпізнав його як дублікат
-    TikTok-версії. Якщо не передано (напр. немає мовлення для субтитрів) —
-    NULL, і publish-код сам падає назад на s3_url.
+    """s3_url — відео для всіх платформ.
     chat_id/message_id — де в Telegram лежить оригінальне відео (щоб
     нагадування й /ig_pending могли послатись на нього як reply)."""
     with get_conn() as conn:
@@ -360,6 +355,15 @@ def set_tiktok_caption_draft(video_id: int, caption: str):
     with get_conn() as conn:
         conn.execute(
             "UPDATE videos SET tiktok_caption=? WHERE id=? AND tiktok_caption IS NULL",
+            (caption, video_id),
+        )
+
+
+def set_instagram_caption_draft(video_id: int, caption: str):
+    """Окремий підпис для Reels, згенерований одразу після обробки відео."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE videos SET instagram_caption=? WHERE id=? AND instagram_caption IS NULL",
             (caption, video_id),
         )
 
@@ -559,6 +563,12 @@ def get_matched_tiktok_ids() -> set:
 def get_video_by_id(video_id: int) -> Optional[dict]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_video_by_url(url: str) -> Optional[dict]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM videos WHERE s3_url=? ORDER BY id LIMIT 1", (url,)).fetchone()
     return dict(row) if row else None
 
 

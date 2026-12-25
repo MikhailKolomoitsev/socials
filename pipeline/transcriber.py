@@ -1,17 +1,7 @@
 """
-Транскрипція аудіо → .ass субтитри, у кількох стилях (по одному на платформу).
+Транскрипція аудіо → .ass субтитри. Одне фінальне відео для всіх платформ.
 Підтримує OpenAI Whisper API та AssemblyAI (вибирається через config).
-
-Навіщо кілька стилів: TikTok і Instagram (і, ймовірно, YouTube Shorts у
-майбутньому) детектять контент, що вже опубліковано десь-інде
-("crossposting"/дублікат), і штучно ріжуть охоплення такому відео. Тому для
-кожної платформи рендеримо ОКРЕМЕ фінальне відео — той самий кліп, але з
-трохи іншим кольором/розміром/позицією субтитрів, тобто помітно різними
-пікселями саме там, де платформа найімовірніше рахує perceptual hash.
-
-Транскрипцію (виклик Whisper/AssemblyAI) робимо ОДИН раз (transcribe_words),
-а сам ASS для кожного стилю рендеримо окремо (build_ass_for_style) — без
-повторних викликів платного API.
+Мова визначається автоматично.
 """
 
 import os
@@ -24,26 +14,15 @@ from config import TMP_DIR, OPENAI_API_KEY, ASSEMBLYAI_API_KEY
 from pipeline.ffmpeg_processor import extract_audio
 
 
-# ── Стилі субтитрів під платформу ────────────────────────────────────────────
-#
-# Щоб додати ще одну платформу (напр. "youtube_shorts") — достатньо додати
-# новий ключ сюди з власним набором параметрів. main.py і queue_runner.py
-# більше нічого міняти не треба: main.py рендерить/вивантажує по одному
-# відео на кожен ключ SUBTITLE_STYLES, і зберігає URL у db.videos у
-# колонку s3_url_<platform> (крім "tiktok" — той лишається в s3_url для
-# зворотної сумісності зі старими рядками БД).
 SUBTITLE_STYLES = {
     "tiktok": {"font_name": "Montserrat ExtraBold", "font_size": 98, "margin_v": 510},
-    "instagram": {"font_name": "Montserrat ExtraBold", "font_size": 100, "margin_v": 520},
 }
 
 
 def transcribe_words(video_path: str) -> tuple[list, list, str]:
     """
-    Транскрибує відео і повертає (word_tuples, segments, plain_text) — БЕЗ
-    побудови ASS, щоб той самий результат транскрипції можна було
-    відрендерити в кілька стилів через build_ass_for_style(), не викликаючи
-    Whisper/AssemblyAI повторно (платний API).
+    Транскрибує відео і повертає (word_tuples, segments, plain_text) — без
+    побудови ASS (її робить build_ass_for_style).
 
     word_tuples: список (word, start, end); порожній список, якщо API не
                  повернув word-level таймстемпи.
@@ -58,7 +37,7 @@ def transcribe_words(video_path: str) -> tuple[list, list, str]:
         raise ValueError("Не задано OPENAI_API_KEY або ASSEMBLYAI_API_KEY у .env")
 
 
-def build_ass_for_style(word_tuples: list, segments: list, style_name: str) -> str:
+def build_ass_for_style(word_tuples: list, segments: list, style_name: str = "tiktok") -> str:
     """Рендерить ASS-субтитри з уже готової транскрипції у стилі style_name
     (див. SUBTITLE_STYLES). Не звертається до жодного зовнішнього API."""
     style = SUBTITLE_STYLES[style_name]
@@ -67,9 +46,7 @@ def build_ass_for_style(word_tuples: list, segments: list, style_name: str) -> s
 
 
 def transcribe_to_srt(video_path: str, style_name: str = "tiktok") -> tuple[str, str]:
-    """Зворотна сумісність: один виклик = транскрипція + ASS ОДНИМ стилем.
-    Використовуй transcribe_words() + build_ass_for_style() там, де потрібно
-    кілька стилів з однієї транскрипції (так робить main.py)."""
+    """Один виклик = транскрипція + ASS."""
     word_tuples, segments, plain_text = transcribe_words(video_path)
     ass_content = build_ass_for_style(word_tuples, segments, style_name)
     srt_path = save_ass(ass_content)
@@ -89,28 +66,15 @@ def _transcribe_whisper_words(video_path: str) -> tuple[list, list, str]:
     # Whisper API має ліміт 25MB — відео легко його перевищує, аудіо — ніколи.
     audio_path = extract_audio(video_path)
     try:
-        # Спочатку пробуємо з явною мовою uk (щоб не плутало з російською)
+        # language не задаємо: Whisper сам визначає мову (примусова uk псувала російську)
         with open(audio_path, "rb") as f:
             response = client.audio.transcriptions.create(
                 model="whisper-1",
                 file=f,
-                language="uk",
                 response_format="verbose_json",
                 timestamp_granularities=["word", "segment"],
             )
-
-        # Якщо Whisper повернув порожній результат з language=uk —
-        # повторюємо без мовного фільтру (auto-detect). Краще будь-які
-        # субтитри, ніж взагалі без них.
-        if not (response.text or "").strip():
-            logger.warning("Whisper з language=uk повернув порожній текст — повторюю без мовного фільтру")
-            with open(audio_path, "rb") as f:
-                response = client.audio.transcriptions.create(
-                    model="whisper-1",
-                    file=f,
-                    response_format="verbose_json",
-                    timestamp_granularities=["word", "segment"],
-                )
+        logger.info(f"Whisper: мова відео — {getattr(response, 'language', '?')}")
     finally:
         try:
             os.remove(audio_path)
@@ -144,7 +108,7 @@ def _transcribe_assemblyai_words(video_path: str) -> tuple[list, list, str]:
     import assemblyai as aai
 
     aai.settings.api_key = ASSEMBLYAI_API_KEY
-    transcriber = aai.Transcriber()
+    transcriber = aai.Transcriber(config=aai.TranscriptionConfig(language_detection=True))
 
     transcript = transcriber.transcribe(video_path)
 

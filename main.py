@@ -102,7 +102,7 @@ from pipeline.cover_generator import generate_cover_ai as generate_cover, regene
 from pipeline.caption_generator import generate_caption
 from pipeline.hook_animation import build_hook_overlay, cleanup_hook_overlay
 from pipeline.broll import build_broll, cleanup_broll
-from pipeline.uploader import upload_file, delete_file as delete_s3_file
+from pipeline.uploader import upload_file, public_url, delete_file as delete_s3_file
 from pipeline.media_cleanup import cleanup_after_reel, delete_video_files, sync_with_bucket
 from scheduler.queue_runner import run as queue_runner_run
 from webapp.server import start_in_background as start_webapp
@@ -830,7 +830,8 @@ async def handle_publish_youtube_callback(update: Update, context: ContextTypes.
             video.get("cover_s3_url"), publish_at,
         )
         db.set_youtube_published(video_id, yt_video_id)
-        await _status(query.message, "✅ " + _youtube_result_line(yt_video_id, publish_at).removeprefix("📺 "))
+        await _status(query.message, "✅ " + _youtube_result_line(yt_video_id, publish_at).removeprefix("📺 "),
+                      reply_markup=InlineKeyboardMarkup(_publish_buttons(db.get_video_by_id(video_id))))
     except (asyncio.CancelledError, cancel.Cancelled):
         db.clear_youtube_slot(video_id)
         raise
@@ -998,10 +999,13 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
         "⏳ Публікую повторно в Instagram Reels..." if is_resend else "⏳ Публікую в Instagram Reels..."
     )
 
-    insta_caption = adapt_caption_for_instagram(video.get("tiktok_caption", ""))
-    # s3_url_instagram — варіант з іншим стилем субтитрів (не TikTok-стиль),
-    # щоб Instagram не порахував відео дублікатом TikTok-публікації і не
-    # порізав охоплення. Fallback на s3_url для старих записів без варіанту.
+    insta_caption = video.get("instagram_caption")
+    if not insta_caption:            # відео, оброблене до появи окремого підпису
+        if (video.get("transcript") or "").strip():
+            insta_caption = await asyncio.to_thread(generate_caption, video["transcript"], "instagram")
+        else:
+            insta_caption = adapt_caption_for_instagram(video.get("tiktok_caption"))
+    # s3_url_instagram заповнено лише у старих записах
     video_url = video.get("s3_url_instagram") or video["s3_url"]
     try:
         media_id = await asyncio.to_thread(
@@ -1147,10 +1151,8 @@ async def handle_publish_tiktok_callback(update: Update, context: ContextTypes.D
         query.message,
         f"{intro}\n\n"
         "Відкрий TikTok і натисни «Опублікувати».\n\n"
-        "Коли будеш готовий — можна одразу закинути це відео в Instagram Reels:",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("📸 Запостити в Instagram", callback_data=f"publish_ig:{video_id}")
-        ]]),
+        "Це відео можна одразу закинути й сюди:",
+        reply_markup=InlineKeyboardMarkup(_publish_buttons(db.get_video_by_id(video_id))),
     )
     # Дублюємо обкладинку й підпис для ЦЬОГО відео — окремими
     # повідомленнями в той самий чат, що й кнопка. cover_s3_url —
@@ -1722,6 +1724,99 @@ async def cmd_cancel_carousel(update: Update, context: ContextTypes.DEFAULT_TYPE
 # збирає ролик (pipeline/montage). Звичайний потік «один файл у папку
 # Publisher → автообробка» цим не зачіпається: підпапки не скануються.
 
+def _publish_buttons(video: dict) -> list:
+    """Кнопки платформ, де цього відео ще немає. Reels — останній: після нього файл
+    видаляється зі сховища."""
+    vid, rows = video["id"], []
+    if YOUTUBE_CLIENT_ID and not video.get("youtube_video_id"):
+        rows.append([InlineKeyboardButton("📺 Опублікувати в YouTube", callback_data=f"publish_yt:{vid}")])
+    if not video.get("tiktok_video_id"):
+        rows.append([InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{vid}")])
+    if not video.get("instagram_media_id"):
+        rows.append([InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{vid}")])
+    return rows
+
+
+def _montage_result_buttons(sid: int, url: str, has_voice: bool) -> InlineKeyboardMarkup:
+    # ключ файлу — у самій кнопці: після правки старе повідомлення публікує саме свою версію
+    key = os.path.splitext(os.path.basename(url))[0]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Переглянути", url=url)],
+        [InlineKeyboardButton("🚀 Опублікувати", callback_data=f"montage_pub:{sid}:{key}")],
+        [InlineKeyboardButton("✏️ Правка (голосом/текстом)", callback_data=f"montage_edit:{sid}")],
+        [InlineKeyboardButton("🎙 Замінити озвучку" if has_voice else "🎙 Додати озвучку",
+                              callback_data=f"montage_vo:{sid}")],
+        [InlineKeyboardButton("🔄 Перемонтувати з нуля", callback_data=f"montage_redo:{sid}")],
+        [InlineKeyboardButton("✅ Закрити", callback_data=f"montage_close:{sid}")],
+    ])
+
+
+def _plan_text(plan: dict) -> str:
+    """Тексти на екрані — з них робимо обкладинку й підписи, якщо в монтажі немає мовлення."""
+    out = []
+    for sc in plan.get("scenes", []):
+        out += [sc.get("text"), sc.get("sub"), (sc.get("plate") or {}).get("text")]
+    return ". ".join(t for t in out if t)
+
+
+@cancellable("Підготовка до публікації")
+async def handle_montage_publish_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«🚀 Опублікувати» під готовим монтажем: робить обкладинку й підписи та дає кнопки
+    платформ. Сам нікуди не публікує."""
+    q = update.callback_query
+    await q.answer()
+    _, sid, key = q.data.split(":")
+    url, chat_id = public_url(f"videos/{key}.mp4"), q.message.chat_id
+    video = db.get_video_by_url(url)
+    local = frame = cover = None
+    try:
+        if not video:
+            sess = db.get_montage_session(int(sid)) or {}
+            local = await asyncio.to_thread(_download_direct_url, url)
+            transcript = ""
+            if await asyncio.to_thread(has_audio_stream, local):
+                _, _, transcript = await asyncio.to_thread(transcribe_words, local)
+            transcript = (transcript or "").strip()
+            text = transcript or _plan_text(json.loads(sess.get("plan_json") or "{}"))
+            frame = await asyncio.to_thread(extract_frame, local, 1.5)
+            cover = await asyncio.to_thread(generate_cover, text, frame)
+            captions = await asyncio.to_thread(_make_captions, text) if text else None
+            cover_url = await asyncio.to_thread(upload_file, cover, "covers")
+            video_id = db.create_video(
+                original_filename=f"Монтаж {datetime.now(_KYIV_TZ):%d.%m %H:%M}", s3_url=url, cover_s3_url=cover_url,
+                transcript=transcript, chat_id=chat_id, message_id=q.message.message_id,
+            )
+            if captions:
+                db.set_tiktok_caption_draft(video_id, captions[0])
+                db.set_instagram_caption_draft(video_id, captions[1])
+            video = db.get_video_by_id(video_id)
+            try:
+                with open(cover, "rb") as img:
+                    await context.bot.send_photo(chat_id=chat_id, photo=img, caption="🖼 Обкладинка",
+                                                 reply_markup=_cover_regen_keyboard(video_id))
+            except Exception as e:
+                logger.warning(f"Не вдалось надіслати обкладинку: {e}")
+            if captions:
+                await _send_captions(context.bot, chat_id, *captions)
+        if video.get("files_deleted_at"):
+            await context.bot.send_message(chat_id, "✅ Цей монтаж уже опубліковано в Reels, файл видалено зі сховища.")
+            return
+        rows = _publish_buttons(video)
+        await context.bot.send_message(
+            chat_id,
+            "Куди публікуємо? Reels натискай останнім: після нього файл видаляється зі сховища." if rows
+            else "✅ Цей монтаж уже опубліковано всюди.",
+            reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        )
+    except Exception as e:
+        logger.exception("Montage: підготовка до публікації")
+        await context.bot.send_message(chat_id, f"❌ Не вдалось підготувати монтаж: {str(e)[:300]}")
+    finally:
+        for p in (local, frame, cover):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+
 def _montage_buttons(sid: int, with_instruction: bool) -> InlineKeyboardMarkup:
     rows = []
     if with_instruction:
@@ -1945,7 +2040,7 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
         if not files:
             db.update_montage_session(sid, status="waiting")
             await _status(
-                status_msg, 
+                status_msg,
                 "📭 У папці ще немає відео. Завантаж кліпи й натисни кнопку знову.",
                 reply_markup=_montage_buttons(sid, with_instruction=bool(sess["instruction"])),
             )
@@ -1965,28 +2060,12 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
         path, plan, total = await asyncio.to_thread(build_montage, paths, instruction, out, prev, progress, voice)
         db.update_montage_session(sid, status="done", plan_json=_json.dumps(plan, ensure_ascii=False))
 
-        if os.path.getsize(path) / 1048576 > 48:   # ліміт Telegram Bot API — 50 МБ
-            small = path.replace(".mp4", "_s.mp4")
-            kbps = int(44 * 8192 / max(total, 1)) - 130
-            await asyncio.to_thread(
-                lambda: cancel.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c:v", "libx264",
-                                        "-preset", "veryfast", "-b:v", f"{kbps}k", "-c:a", "copy", small], check=True))
-            path = small
+        await _status(status_msg, "☁️ Завантажую готовий монтаж у сховище...")
+        url = await asyncio.to_thread(upload_file, path, "videos")
         caption = (f"🎞 Готово: {total:.0f} с, сцен: {len(plan['scenes'])}, мова: {plan['language']}, "
                    + ("з твоєю озвучкою." if voice else
                       "зі звуком кліпів." if plan["keep_audio"] else "без звуку (озвучиш окремо)."))
-        with open(path, "rb") as fh:
-            await context.bot.send_video(
-                chat_id, fh, caption=caption, supports_streaming=True, width=1080, height=1920,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✏️ Правка (голосом/текстом)", callback_data=f"montage_edit:{sid}")],
-                    [InlineKeyboardButton("🎙 Замінити озвучку" if voice else "🎙 Додати озвучку",
-                                          callback_data=f"montage_vo:{sid}")],
-                    [InlineKeyboardButton("🔄 Перемонтувати з нуля", callback_data=f"montage_redo:{sid}")],
-                    [InlineKeyboardButton("✅ Закрити", callback_data=f"montage_close:{sid}")],
-                ]),
-                read_timeout=180, write_timeout=180,
-            )
+        await context.bot.send_message(chat_id, caption, reply_markup=_montage_result_buttons(sid, url, bool(voice)))
         try:
             await status_msg.delete()
         except Exception as e:       # відео вже надіслано — це не провал монтажу
@@ -1995,12 +2074,12 @@ async def _run_montage(chat_id: int, context: ContextTypes.DEFAULT_TYPE, sess: d
         logger.exception("Montage: помилка")
         db.update_montage_session(sid, status="waiting")
         await _status(
-                status_msg, 
+                status_msg,
             f"❌ Монтаж не вдався: {str(e)[:300]}",
             reply_markup=_montage_buttons(sid, with_instruction=bool(sess.get("instruction"))),
         )
     finally:
-        for p in paths + paths_extra + [out, out.replace(".mp4", "_s.mp4")]:
+        for p in paths + paths_extra + [out]:
             if os.path.exists(p):
                 os.remove(p)
 
@@ -2556,6 +2635,24 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
             unmark_processing(file_id)
 
 
+def _make_captions(text: str) -> tuple:
+    """Два окремі підписи: (TikTok, Instagram)."""
+    return generate_caption(text, "tiktok"), generate_caption(text, "instagram")
+
+
+async def _send_captions(bot, chat_id: int, tiktok_caption: str, insta_caption: str, label: str = "") -> None:
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"📋 Підписи{label} — натисни, щоб скопіювати.\n\n"
+                 f"TikTok:\n<pre>{html.escape(tiktok_caption)}</pre>\n\n"
+                 f"Instagram (піде в Reels сам):\n<pre>{html.escape(insta_caption)}</pre>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.warning(f"Не вдалось надіслати підписи: {e}")
+
+
 async def _process_drive_file(
     app, chat_id: int, msg, local_path: str, filename: str, file_id: str = "",
     source_type: str = "drive", source_ref: str = None,
@@ -2571,10 +2668,9 @@ async def _process_drive_file(
     виклик з Drive-поллера/кнопки)."""
     source_ref = source_ref if source_ref is not None else file_id
     std_path = no_silence_path = vertical_path = None
-    ass_paths = []
-    final_video_paths = {}
+    ass_path = final_path = None
     frame_path = cover_path = None
-    tiktok_caption = None
+    tiktok_caption = insta_caption = None
     split_cleanup = []
     hook_overlay = None
     broll = None
@@ -2589,8 +2685,7 @@ async def _process_drive_file(
             journal_id = None
 
     try:
-        # Відео без звуку — пропускаємо повністю, див. коментар у
-        # _process_video_file вище.
+        # Відео без звуку — пропускаємо повністю.
         if not await asyncio.to_thread(has_audio_stream, local_path):
             db.mark_skipped(filename, "no_audio")
             journal_done()
@@ -2613,8 +2708,6 @@ async def _process_drive_file(
         await _status(msg, f"📐 «{filename}» — приводжу до 9:16...")
         vertical_path = await asyncio.to_thread(normalize_vertical, no_silence_path)
 
-        # Окреме відео на TikTok і на Instagram (інший стиль субтитрів) —
-        # див. коментар у _process_video_file вище.
         if transcript and transcript.strip():
             if HOOK_ANIMATION_ENABLED or BROLL_ENABLED:
                 await _status(msg, f"✨ «{filename}» — малюю анімовані хуки й вставки...")
@@ -2628,44 +2721,29 @@ async def _process_drive_file(
                 motion_vf = await asyncio.to_thread(build_motion_fx, word_tuples, _dur, _size, hook_overlay, broll)
                 if motion_vf:
                     color_vf = f"{color_vf},{motion_vf}" if color_vf else motion_vf
-            for platform in ("tiktok", "instagram"):
-                await _status(msg, f"🎬 «{filename}» — накладаю субтитри ({platform})...")
-                ass_content = build_ass_for_style(word_tuples, segments, platform)
-                ass_path = await asyncio.to_thread(save_ass, ass_content)
-                ass_paths.append(ass_path)
-                final_video_paths[platform] = await asyncio.to_thread(burn_subtitles, vertical_path, ass_path, hook_overlay, broll, color_vf)
+            await _status(msg, f"🎬 «{filename}» — накладаю субтитри...")
+            ass_path = await asyncio.to_thread(save_ass, build_ass_for_style(word_tuples, segments))
+            final_path = await asyncio.to_thread(burn_subtitles, vertical_path, ass_path, hook_overlay, broll, color_vf)
         else:
-            final_video_paths["tiktok"] = vertical_path
-            final_video_paths["instagram"] = vertical_path
+            final_path = vertical_path
 
         await _status(msg, f"🖼 «{filename}» — генерую обкладинку...")
-        frame_path = await asyncio.to_thread(extract_frame, final_video_paths["tiktok"], 1.5)
+        frame_path = await asyncio.to_thread(extract_frame, final_path, 1.5)
         cover_path = await asyncio.to_thread(generate_cover, transcript, frame_path)
 
-        # Якщо фінальне відео задовге — ріжемо на частини, див. коментар у
-        # _process_video_file вище (крок 5.5).
-        duration = await asyncio.to_thread(get_duration, final_video_paths["tiktok"])
+        # Якщо фінальне відео задовге — ріжемо на рівні частини.
+        duration = await asyncio.to_thread(get_duration, final_path)
         num_parts = math.ceil(duration / VIDEO_SPLIT_TARGET_SECONDS) if duration > VIDEO_SPLIT_THRESHOLD_SECONDS else 1
         if num_parts > 1:
             await _status(msg, f"✂️ «{filename}» — відео задовге ({int(duration)}с), ріжу на {num_parts} частини...")
-            tiktok_parts = await asyncio.to_thread(split_video, final_video_paths["tiktok"], num_parts)
-            split_cleanup.extend(tiktok_parts)
-            if final_video_paths["instagram"] != final_video_paths["tiktok"]:
-                instagram_parts = await asyncio.to_thread(split_video, final_video_paths["instagram"], num_parts)
-                split_cleanup.extend(instagram_parts)
-            else:
-                instagram_parts = tiktok_parts
+            parts = await asyncio.to_thread(split_video, final_path, num_parts)
+            split_cleanup.extend(parts)
         else:
-            tiktok_parts = [final_video_paths["tiktok"]]
-            instagram_parts = [final_video_paths["instagram"]]
+            parts = [final_path]
 
-        # Підпис (GPT) — один раз, використовується для кожної частини.
+        # Підписи (GPT) — один раз, спільні для всіх частин.
         if transcript and transcript.strip():
-            try:
-                tiktok_caption = await asyncio.to_thread(generate_caption, transcript, "tiktok")
-            except Exception as e:
-                logger.warning(f"Caption generation failed: {e}")
-                tiktok_caption = None
+            tiktok_caption, insta_caption = await asyncio.to_thread(_make_captions, transcript)
 
         for i in range(num_parts):
             part_num = i + 1
@@ -2678,18 +2756,12 @@ async def _process_drive_file(
                 split_cleanup.append(cover_for_part)
 
             await _status(msg, f"☁️ «{filename}»{part_label} — завантажую на S3...")
-            s3_video_url = await asyncio.to_thread(upload_file, tiktok_parts[i], "videos")
-            s3_video_url_instagram = (
-                await asyncio.to_thread(upload_file, instagram_parts[i], "videos")
-                if instagram_parts[i] != tiktok_parts[i]
-                else s3_video_url
-            )
+            s3_video_url = await asyncio.to_thread(upload_file, parts[i], "videos")
             s3_cover_url = await asyncio.to_thread(upload_file, cover_for_part, "covers")
 
             video_id = db.create_video(
                 original_filename=f"{filename}{part_label}",
                 s3_url=s3_video_url,
-                s3_url_instagram=s3_video_url_instagram,
                 cover_s3_url=s3_cover_url,
                 transcript=transcript,
                 chat_id=chat_id,
@@ -2701,6 +2773,7 @@ async def _process_drive_file(
             # Підпис + обкладинка
             if tiktok_caption:
                 db.set_tiktok_caption_draft(video_id, tiktok_caption)
+                db.set_instagram_caption_draft(video_id, insta_caption)
 
                 try:
                     with open(cover_for_part, "rb") as img:
@@ -2711,26 +2784,17 @@ async def _process_drive_file(
                 except Exception as e:
                     logger.warning(f"Не вдалось надіслати обкладинку: {e}")
 
-                try:
-                    await app.bot.send_message(
-                        chat_id=chat_id,
-                        text=f"📋 Підпис для TikTok{part_label} — натисни щоб скопіювати:\n\n"
-                             f"<pre>{html.escape(tiktok_caption)}</pre>",
-                        parse_mode="HTML",
-                    )
-                except Exception as e:
-                    logger.warning(f"Не вдалось надіслати підпис: {e}")
+                await _send_captions(app.bot, chat_id, tiktok_caption, insta_caption, part_label)
 
             # YouTube Shorts — повністю автоматично, публічно, без кнопки. Див.
             # коментар у _auto_publish_youtube (main.py) вище.
             await _status(msg, f"📺 «{filename}»{part_label} — публікую в YouTube Shorts...")
             youtube_line, youtube_failed = await _auto_publish_youtube(
-                video_id, tiktok_parts[i], _youtube_title(tiktok_caption or filename, part_label), transcript or "",
+                video_id, parts[i], _youtube_title(tiktok_caption or filename, part_label), transcript or "",
                 cover_for_part,
             )
 
-            # TikTok НЕ відправляється автоматично — див. коментар у
-            # _process_video_file вище.
+            # TikTok НЕ відправляється автоматично — лише кнопкою.
             transcript_line = f"📝 <i>{html.escape(transcript[:100])}...</i>\n\n" if transcript and transcript.strip() else ""
             final_buttons = [
                 [InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")],
@@ -2779,8 +2843,8 @@ async def _process_drive_file(
     finally:
         unmark_processing(file_id)
         cleanup_paths = [
-            local_path, std_path, no_silence_path, vertical_path, *ass_paths,
-            *final_video_paths.values(), frame_path, cover_path, *split_cleanup,
+            local_path, std_path, no_silence_path, vertical_path, ass_path,
+            final_path, frame_path, cover_path, *split_cleanup,
         ]
         for path in cleanup_paths:
             if not path:
@@ -2935,6 +2999,7 @@ def main():
     app.add_handler(MessageHandler(filters.Text([BTN_MONTAGE]), cmd_montage))
     app.add_handler(CommandHandler("montage", cmd_montage))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(CallbackQueryHandler(handle_montage_publish_callback, pattern=r"^montage_pub:", block=False))
     app.add_handler(CallbackQueryHandler(handle_montage_callback, pattern=r"^montage_"))
     # Вільний текст — тільки для підпису каруселі, що очікує на нього (див.
     # handle_carousel_caption_text: якщо очікування немає — нічого не робить).

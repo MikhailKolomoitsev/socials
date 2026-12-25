@@ -7,6 +7,7 @@
 """
 
 import logging
+import re
 
 from config import OPENAI_API_KEY
 
@@ -57,7 +58,7 @@ _INSTAGRAM_SYSTEM = """\
 - Перший рядок — хук (питання, влучна думка, або щось що миттєво відгукується). Має змусити натиснути "ще".
 - 3-5 рядків основного тексту: глибше ніж TikTok, але без лекції. Можна поділитись особистим спостереженням або кумедним моментом з практики.
 - CTA: збережи / поділись / напиши в коментарях що думаєш / відправ тому хто це зараз потребує.
-- Пустий рядок, потім 20-25 хештегів. Мікс: нішеві (конкретна тема) + тематичні + широкі для охоплення.
+- Пустий рядок, потім РІВНО 5 хештегів (Instagram не приймає більше): 3 нішеві за темою відео + 2 ширші тематичні. Без списку ключових слів після них.
 - Мова: українська (або та, якою говорять у транскрипції).
 - Довжина тексту без хештегів: 200-400 символів.
 - Іноді — легка "людська" деталь: розмовна конструкція, три крапки, особисте "я", скорочення.\
@@ -102,7 +103,8 @@ def generate_caption(transcript: str, platform: str = "tiktok") -> str:
             temperature=0.92,   # трохи вище за дефолт — менше шаблонності
             max_tokens=450,
         )
-        return response.choices[0].message.content.strip()
+        text = response.choices[0].message.content.strip()
+        return limit_hashtags(text) if platform == "instagram" else text
 
     except Exception as e:
         logger.warning(f"GPT-4o caption generation failed ({e}), using fallback")
@@ -111,15 +113,24 @@ def generate_caption(transcript: str, platform: str = "tiktok") -> str:
 
 # ── Внутрішні утиліти ─────────────────────────────────────────────────────────
 
+def limit_hashtags(text: str, limit: int = 5) -> str:
+    """Лишає перші limit хештегів: Instagram обмежив їх до 5 на публікацію."""
+    seen = 0
+
+    def keep(m):
+        nonlocal seen
+        seen += 1
+        return m[0] if seen <= limit else ""
+    return re.sub(r"[ \t]*#\w[\w'’]*", keep, text).strip()
+
+
 def _fallback(transcript: str, platform: str) -> str:
     """Базовий caption без GPT — на випадок недоступності OpenAI."""
     base = (transcript or "").strip()[:200] or "Новий відео"
     if platform == "instagram":
         return (
             f"{base}\n\n"
-            "#hypnotherapy #hypnosis #mentalhealth #psychology #selfcare "
-            "#anxiety #mindset #healing #ukraineinstagram #reels #instareels "
-            "#explore #motivationalquotes #wellbeing #therapy"
+            "#гіпнотерапія #підсвідомість #психологія #ментальнездоровя #самопізнання"
         )
     return (
         f"{base}\n\n"

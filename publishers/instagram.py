@@ -311,13 +311,11 @@ def _wait_for_container(container_id: str, access_token: str, max_retries: int =
 
 
 def adapt_caption_for_instagram(tiktok_caption: str) -> str:
-    """
-    Адаптує підпис з TikTok для Instagram.
-    Можна розширити генерацією через OpenAI.
-    """
+    """Запасний варіант, коли окремого підпису для Instagram немає й нема з чого
+    його згенерувати (відео без мовлення)."""
+    from pipeline.caption_generator import limit_hashtags
     caption = (tiktok_caption or "").replace("#fyp", "#reels").replace("#foryou", "#explore")
-    insta_tags = "\n\n#reels #instareels #hypnotherapy"
-    return caption + insta_tags
+    return limit_hashtags(caption)
 
 
 def _publish_container(ig_user_id, access_token: str, container_id: str) -> str:

@@ -1,11 +1,15 @@
 """
 FFmpeg обробка відео:
-  1. Видалення тиші (silence removal)
+  1. Вкорочення пауз і прискорення на 5%
   2. Burn-in субтитрів з .srt файлу
 """
 
 from pipeline import cancel
+import array
 import json
+import logging
+import math
+import operator
 import os
 import re
 import subprocess
@@ -13,6 +17,8 @@ import uuid
 import ffmpeg
 from pipeline.caption_style import dim_png
 from config import TMP_DIR
+
+logger = logging.getLogger(__name__)
 
 
 def _run(stream):
@@ -56,48 +62,139 @@ def to_standard_mp4(input_path: str) -> str:
     return output_path
 
 
-def remove_silence(input_path: str, silence_threshold: float = -35.0, min_silence_duration: float = 0.5) -> str:
+# Паузи, довші за MIN_PAUSE, вкорочуються до PAD_AFTER + PAD_BEFORE (~0.2 с): запас по
+# краях, щоб не з'їдались кінці й початки слів. Після цього все прискорюється у SPEED разів.
+MIN_PAUSE = 0.35
+PAD_AFTER = 0.12
+PAD_BEFORE = 0.08
+SPEED = 1.05
+FPS = 30                       # to_standard_mp4 завжди дає 30 кадрів/с
+_FRAME = 0.02                  # крок вимірювання гучності, с
+
+
+def remove_silence(input_path: str, speed: float = SPEED) -> str:
     """
-    Видаляє паузи з відео (синхронно з відео- і аудіопотоку).
+    Вкорочує паузи в мовленні й прискорює відео разом зі звуком (тон голосу не
+    змінюється). Викликати до транскрипції — тоді таймкоди субтитрів уже правильні.
 
-    Важливо: попередня версія застосовувала фільтр "silenceremove" тільки до
-    .audio і повертала лише його — відеопотік повністю зникав з вихідного
-    файлу (через .audio.filter(...).output(...) у ffmpeg-python мапиться
-    тільки той один потік, на якому викликано .output()). Через це наступні
-    кроки пайплайну (burn_subtitles, extract_frame) отримували відео без
-    жодного відеокадру і extract_frame падав з "ffmpeg error".
-
-    Тепер: детектуємо тихі інтервали через ffmpeg silencedetect, інвертуємо
-    їх у список "живих" шматків і виконуємо trim+concat одночасно для
-    відео й аудіо, щоб вони лишались синхронними.
-
-    Args:
-        input_path: шлях до вхідного відео
-        silence_threshold: поріг тиші в dB (за замовчуванням -35 dB)
-        min_silence_duration: мінімальна тривалість тиші для видалення (секунди)
-
-    Returns:
-        Шлях до обробленого відео
+    Усе робиться за один прохід ffmpeg: межі шматків вирівняні по кадрах, тому відео
+    і звук не розходяться, скільки б пауз не було. Повертає шлях до нового відео.
     """
     output_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_nosilence.mp4")
-
     duration = _probe_duration(input_path)
-    silence_intervals = _detect_silence(input_path, silence_threshold, min_silence_duration)
-    keep_segments = _invert_intervals(silence_intervals, duration)
+    segments = _speech_segments(input_path, duration)
+    kept = sum(e - s for s, e in segments)
+    logger.info(f"Паузи: {duration:.1f}с → {kept:.1f}с ({len(segments)} шматків), "
+                f"після прискорення ×{speed} — {kept / speed:.1f}с")
+    _cut_and_speed(input_path, segments, speed, output_path)
+    return output_path
 
-    if not keep_segments or len(keep_segments) == 1 and keep_segments[0] == (0.0, duration):
-        # Тиші не знайдено — просто копіюємо файл без перекодування.
+
+def _speech_segments(path: str, duration: float) -> list:
+    """Шматки (start, end), які лишаємо, вирівняні по кадрах."""
+    pauses = _find_pauses(_loudness(path))
+    keep = _invert_intervals(pauses, duration)
+    if sum(e - s for s, e in keep) < duration * 0.4:
+        # Лишилось би менше 40% — схоже, це не мовлення (тренування, музика з ударами).
+        # Ріжемо обережно: лише справжню тишу.
+        keep = _invert_intervals(_detect_silence(path, -35.0, 0.5), duration)
+    out = []
+    for start, end in keep:
+        start, end = round(start * FPS) / FPS, round(end * FPS) / FPS
+        if end > start:
+            out.append((start, end))
+    return out or [(0.0, duration)]
+
+
+def _loudness(path: str) -> list:
+    """Гучність (RMS, дБ) кожних 20 мс звуку."""
+    rate = 16000
+    result = cancel.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-vn", "-af", "aresample=async=1:first_pts=0,highpass=f=100",
+         "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        tail = "\n".join(result.stderr.decode("utf-8", "ignore").strip().splitlines()[-10:])
+        raise RuntimeError(f"ffmpeg помилка (гучність): {tail}")
+    samples = array.array("h", result.stdout[:len(result.stdout) // 2 * 2])
+    n = int(rate * _FRAME)
+    levels = []
+    for i in range(0, len(samples), n):
+        chunk = samples[i:i + n]
+        power = sum(map(operator.mul, chunk, chunk)) / len(chunk) / 32768 ** 2
+        levels.append(10 * math.log10(power) if power > 1e-9 else -90.0)
+    return levels
+
+
+def _find_pauses(levels: list) -> list:
+    """
+    Паузи (start, end) — що саме вирізати, вже із запасом по краях.
+
+    Поріг підлаштовується під запис: фіксовані -35 дБ не бачили пауз, коли в кадрі
+    шумить вулиця чи кімната, і могли різати тихий голос.
+    """
+    if not levels:
+        return []
+    ranked = sorted(levels)
+    noise, speech = ranked[len(ranked) // 10], ranked[int(len(ranked) * 0.95)]
+    threshold = max(speech - 24, min(noise + 6, speech - 14))
+
+    pauses, start = [], None
+    total = len(levels)
+    for i in range(total + 1):
+        quiet = i < total and levels[i] < threshold
+        if quiet and start is None:
+            start = i
+        elif not quiet and start is not None:
+            if (i - start) * _FRAME >= MIN_PAUSE:
+                a = 0.0 if start == 0 else start * _FRAME + PAD_AFTER
+                b = float("inf") if i == total else i * _FRAME - PAD_BEFORE
+                pauses.append((a, b))
+            start = None
+    return pauses
+
+
+def _sum_expr(terms: list) -> str:
+    """a+b+c+… збалансованим деревом: довгий ланцюжок (100+ пауз) ffmpeg не розбирає."""
+    if len(terms) == 1:
+        return terms[0]
+    mid = len(terms) // 2
+    return f"({_sum_expr(terms[:mid])}+{_sum_expr(terms[mid:])})"
+
+
+def _cut_and_speed(input_path: str, segments: list, speed: float, output_path: str) -> None:
+    half = 0.5 / FPS           # межа посередині між кадрами — без похибок округлення
+    pick = _sum_expr([f"between(t,{s - half:.4f},{e - half:.4f})" for s, e in segments])
+    graph = [f"[0:v]fps={FPS},select='{pick}',setpts=N/{FPS * speed}/TB,fps={FPS}[v]",
+             "[0:a]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
+             f"asplit={len(segments)}" + "".join(f"[s{i}]" for i in range(len(segments)))]
+    for i, (s, e) in enumerate(segments):
+        # 5 мс згасання на стиках, щоб не клацало; apad — якщо звук коротший за відео
+        length = e - s
+        graph.append(f"[s{i}]atrim={s:.4f}:{e:.4f},asetpts=PTS-STARTPTS,apad=whole_dur={length:.4f},"
+                     f"afade=t=in:d=0.005,afade=t=out:st={max(0.0, length - 0.005):.4f}:d=0.005[p{i}]")
+    graph.append("".join(f"[p{i}]" for i in range(len(segments)))
+                 + f"concat=n={len(segments)}:v=0:a=1,atempo={speed}[a]")
+
+    # граф у файлі: з сотнями пауз він задовгий для командного рядка
+    script = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_cut.txt")
+    try:
+        with open(script, "w") as f:
+            f.write(";\n".join(graph))
         result = cancel.run(
-            ["ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", output_path],
+            ["ffmpeg", "-y", "-i", input_path, "-filter_complex_script", script,
+             "-map", "[v]", "-map", "[a]",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", output_path],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
             tail = "\n".join(result.stderr.strip().splitlines()[-15:])
-            raise RuntimeError(f"ffmpeg помилка (copy): {tail}")
-        return output_path
-
-    _trim_and_concat(input_path, keep_segments, output_path)
-    return output_path
+            raise RuntimeError(f"ffmpeg помилка (паузи й темп): {tail}")
+    finally:
+        if os.path.exists(script):
+            os.remove(script)
 
 
 def _probe_duration(path: str) -> float:
@@ -125,10 +222,8 @@ def split_video(input_path: str, num_parts: int = 2) -> list:
     Shorts посту (main.py: поріг ~1.5 хв) — власник отримує кожну частину
     окремим постом з власними кнопками публікації.
 
-    На відміну від _trim_and_concat (де кожен сегмент потім склеюється в
-    один файл через concat demuxer), тут кожна частина — САМОСТІЙНИЙ
-    вихідний файл, тому склейка не потрібна, лише trim+re-encode (той самий
-    підхід, що й для сегментів у _trim_and_concat: -ss/-to з перекодуванням,
+    Кожна частина — САМОСТІЙНИЙ
+    вихідний файл, тому склейка не потрібна, лише trim+re-encode (-ss/-to з перекодуванням,
     бо -c copy може різати не на keyframe і псувати частину).
     """
     duration = _probe_duration(input_path)
@@ -201,69 +296,6 @@ def _invert_intervals(silence: list, duration: float) -> list:
         keep.append((cursor, duration))
     # Прибираємо надто короткі шматки (артефакти детекції)
     return [(s, e) for s, e in keep if e - s > 0.05]
-
-
-def _trim_and_concat(input_path: str, segments: list, output_path: str):
-    """
-    Надійний trim+concat через concat demuxer:
-      1. Кожен сегмент кодується окремо (→ temp файл з keyframe на початку)
-      2. Всі temp файли об'єднуються через concat demuxer з -c copy
-
-    Попередній підхід (один filter_complex на всі сегменти) давав frame=0
-    після to_standard_mp4 бо trim filter не міг знайти keyframe у потрібний
-    момент при постійному FPS H.264 потоці.
-    """
-    temp_files = []
-    concat_list_lines = []
-
-    try:
-        for i, (start, end) in enumerate(segments):
-            seg_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_seg{i}.mp4")
-            temp_files.append(seg_path)
-
-            cmd = [
-                "ffmpeg", "-y",
-                "-ss", f"{start:.3f}",
-                "-to", f"{end:.3f}",
-                "-i", input_path,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k",
-                "-avoid_negative_ts", "make_zero",
-                seg_path,
-            ]
-            result = cancel.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                tail = "\n".join(result.stderr.strip().splitlines()[-10:])
-                raise RuntimeError(f"ffmpeg помилка (trim сегмент {i}): {tail}")
-
-            concat_list_lines.append(f"file '{seg_path}'")
-
-        # Записуємо список сегментів у тимчасовий файл
-        concat_txt = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_concat.txt")
-        temp_files.append(concat_txt)
-        with open(concat_txt, "w") as f:
-            f.write("\n".join(concat_list_lines))
-
-        # Склеюємо без перекодування
-        cmd = [
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", concat_txt,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            output_path,
-        ]
-        result = cancel.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            tail = "\n".join(result.stderr.strip().splitlines()[-10:])
-            raise RuntimeError(f"ffmpeg помилка (concat): {tail}")
-
-    finally:
-        for p in temp_files:
-            try:
-                os.remove(p)
-            except Exception:
-                pass
 
 
 def normalize_vertical(input_path: str, width: int = 1080, height: int = 1920) -> str:

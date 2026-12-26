@@ -2699,7 +2699,7 @@ async def _process_drive_file(
         await _status(msg, f"🔄 «{filename}» — конвертую формат...")
         std_path = await asyncio.to_thread(to_standard_mp4, local_path)
 
-        await _status(msg, f"✂️ «{filename}» — видаляю паузи...")
+        await _status(msg, f"✂️ «{filename}» — вкорочую паузи й прискорюю на 5%...")
         no_silence_path = await asyncio.to_thread(remove_silence, std_path)
 
         await _status(msg, f"📝 «{filename}» — транскрибую...")

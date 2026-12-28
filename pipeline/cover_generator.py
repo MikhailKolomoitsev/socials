@@ -11,7 +11,7 @@
 
   Старий режим "flux" / регенерація за настроєм:
       1. GPT-4o витягує hook-текст (коротке питання або удар) + опис сцени
-      2. fal.ai FLUX генерує теплий, світлий, шамансько-балійський
+      2. OpenAI (запасний — fal.ai FLUX) генерує теплий, світлий, шамансько-балійський
          медитативний фон (природа/ритуальні предмети — НЕ темний/похмурий,
          контент сам по собі світлий, обкладинка має притягувати)
       3. Pillow накладає hook ЗВЕРХУ великим жирним шрифтом + логотип знизу
@@ -23,9 +23,10 @@
   2. DejaVuSans-Bold / LiberationSans-Bold (системні)
   3. PIL default
 
-Стиль fal.ai перевизначається через env COVER_STYLE_SUFFIX.
+Стиль картинки перевизначається через env COVER_STYLE_SUFFIX.
 """
 
+import base64
 import io
 import json
 import logging
@@ -38,7 +39,7 @@ import requests as http_requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import db
-from config import TMP_DIR, OPENAI_API_KEY, FAL_KEY
+from config import TMP_DIR, OPENAI_API_KEY, FAL_KEY, IMAGE_MODEL, IMAGE_QUALITY
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +156,7 @@ def regenerate_cover_ai(transcript: str, mood: str) -> str:
     plan = _plan_cover_text(transcript)
     logger.info(f"Regen cover ({mood}): {plan} | prompt: {image_prompt[:80]}…")
     style_override = f"{MOOD_STYLES[mood]} {_BASE_STYLE}"
-    bg = _fal_generate(image_prompt, style_override=style_override)
+    bg = _generate_image(image_prompt, style_override=style_override)
     return _compose_cover(bg.resize((COVER_WIDTH, COVER_HEIGHT), Image.LANCZOS), plan)
 
 
@@ -163,7 +164,7 @@ def regenerate_cover_ai(transcript: str, mood: str) -> str:
 
 def _pick_source(has_frame: bool) -> str:
     """Звідки фон обкладинки: "frame" (кадр відео) / "photo" (твоє фото з
-    assets/photos) / "flux" (генерація fal.ai). COVER_MODE=random (за
+    assets/photos) / "flux" (AI-генерація). COVER_MODE=random (за
     замовчуванням) обирає навмання; можна примусово frame|photo|flux."""
     mode = os.getenv("COVER_MODE", "random").lower()
     if mode in ("frame", "photo", "flux"):
@@ -193,9 +194,9 @@ def generate_cover_ai(transcript: str, frame_path: str) -> str:
         if source == "flux":
             try:
                 _hook, image_prompt = _plan_cover(transcript)
-                bg = _fal_generate(image_prompt)
+                bg = _generate_image(image_prompt)
             except Exception as e:
-                logger.warning(f"FLUX-фон не вдався ({e}), беру фото")
+                logger.warning(f"AI-фон не вдався ({e}), беру фото")
                 source = "photo"
         if source == "frame":
             bg = _fit_cover(Image.open(frame_path).convert("RGB"), COVER_WIDTH, COVER_HEIGHT)
@@ -240,7 +241,7 @@ def add_part_label(cover_path: str, part_number: int, total_parts: int) -> str:
     """
     Домальовує позначку "ЧАСТИНА N/M" поверх УЖЕ готової обкладинки — для
     відео, розрізаних на частини через задовгу тривалість (main.py, поріг
-    ~1.5 хв). AI-генерація (GPT hook + fal.ai фон) відбувається ОДИН РАЗ на
+    ~1.5 хв). AI-генерація (GPT hook + AI-фон) відбувається ОДИН РАЗ на
     все вихідне відео (дорого й повільно) — сюди приходить вже готовий
     cover_path, і ця функція лише додає napис на копію, без повторної
     генерації.
@@ -348,28 +349,47 @@ def _plan_cover(transcript: str) -> tuple:
     return hook, prompt
 
 
-def _fal_generate(concept_prompt: str, style_override: str = None) -> Image.Image:
+def _generate_image(concept_prompt: str, style_override: str = None) -> Image.Image:
     """
-    fal.ai FLUX → PIL Image (1080×1920, нативний 9:16).
-
-    Модель: fal-ai/flux/dev
-      - висока якість, ~$0.025/зображення
-      - підтримує довільний розмір
-      - час генерації: ~5-15 сек
+    AI-картинка 1080×1920: OpenAI (IMAGE_MODEL), а якщо не вийшло (баланс, модерація,
+    збій) — fal.ai FLUX. Не вийшло ніде — RuntimeError, далі викликач має свій fallback.
 
     style_override — готовий (уже з _BASE_STYLE) рядок стилю, напр. з
     regenerate_cover_ai (mood-перегенерація) — якщо задано, звичайна
     ротація (_pick_style, і її лічильник у БД) НЕ чіпається.
-
-    Якщо FAL_KEY не задано — піднімає RuntimeError → fallback у generate_cover_ai.
     """
-    if not FAL_KEY:
-        raise RuntimeError("FAL_KEY не задано — пропускаємо fal.ai генерацію")
-
-    import fal_client
-
     style = style_override if style_override is not None else _pick_style()
-    full_prompt = f"{concept_prompt}. {style}"
+    prompt = f"{concept_prompt}. {style}"
+    errors = []
+    for name, key, generate in (("OpenAI", OPENAI_API_KEY, _openai_image), ("fal.ai", FAL_KEY, _fal_image)):
+        if not key:
+            continue
+        try:
+            img = generate(prompt)
+            logger.info(f"Картинка: {name}")
+            return _fit_cover(img, COVER_WIDTH, COVER_HEIGHT)
+        except Exception as e:
+            logger.warning(f"Картинка через {name} не вдалась: {e}")
+            errors.append(f"{name}: {e}")
+    raise RuntimeError("; ".join(errors) or "не задано OPENAI_API_KEY чи FAL_KEY")
+
+
+def _openai_image(prompt: str) -> Image.Image:
+    r = http_requests.post(
+        "https://api.openai.com/v1/images/generations",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+        json={"model": IMAGE_MODEL, "prompt": prompt, "size": "1088x1920",   # сторони кратні 16
+              "quality": IMAGE_QUALITY, "output_format": "jpeg", "output_compression": 95, "moderation": "low"},
+        timeout=120,
+    )
+    if not r.ok:
+        raise RuntimeError(f"{r.status_code} {r.text[:300]}")
+    return Image.open(io.BytesIO(base64.b64decode(r.json()["data"][0]["b64_json"]))).convert("RGB")
+
+
+def _fal_image(prompt: str) -> Image.Image:
+    """fal-ai/flux/dev, ~5-15 с."""
+    import fal_client
 
     # Встановлюємо ключ для fal-client (він читає змінну середовища FAL_KEY,
     # але встановлюємо явно для надійності)
@@ -379,7 +399,7 @@ def _fal_generate(concept_prompt: str, style_override: str = None) -> Image.Imag
     result = fal_client.run(
         "fal-ai/flux/dev",
         arguments={
-            "prompt": full_prompt,
+            "prompt": prompt,
             "image_size": {
                 "width": 1080,
                 "height": 1920,

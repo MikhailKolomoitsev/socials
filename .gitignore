@@ -5,3 +5,5 @@ __pycache__/
 *.pyc
 .DS_Store
 /tmp/
+assets/tinyasr/models/
+tools/tinyasr-cli/target/

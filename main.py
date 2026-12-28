@@ -167,7 +167,7 @@ PAGE_SIZE = 15
 # ~2.25 хв, 7 хв дає 3 частини по ~2.33 хв). Кожна частина далі
 # публікується/надсилається як самостійне відео (_process_video_file/
 # _process_drive_file). Обкладинку генеруємо один раз на все відео
-# (дорого — GPT + fal.ai) і лише домальовуємо напис "ЧАСТИНА N/M" на копії
+# (дорого — GPT + AI-картинка) і лише домальовуємо напис "ЧАСТИНА N/M" на копії
 # для кожної частини (cover_generator.add_part_label).
 VIDEO_SPLIT_THRESHOLD_SECONDS = 180  # 3 хв
 VIDEO_SPLIT_TARGET_SECONDS = 180  # 3 хв
@@ -2441,8 +2441,8 @@ def _schedule_error_message_deletion(job_queue, chat_id: int, message_id: int):
 
 
 async def _build_overlays(transcript, word_tuples, segments, duration):
-    """Хуки (Pillow) і AI-вставки (GPT + FLUX + ffmpeg) будуються ПАРАЛЕЛЬНО —
-    вставки довше через очікування fal.ai. Повертає (hook_overlay, broll);
+    """Хуки (Pillow) і AI-вставки (GPT + AI-картинки + ffmpeg) будуються ПАРАЛЕЛЬНО —
+    вставки довше через очікування картинок. Повертає (hook_overlay, broll);
     кожен — None, якщо вимкнено або не вдалось (пайплайн іде далі без них)."""
     async def hooks():
         if not HOOK_ANIMATION_ENABLED:

@@ -3,3 +3,7 @@
 # без жодного зареєстрованого шрифту burn-in субтитрів проходить без помилки,
 # але текст просто невидимий (немає гліфів, особливо для кирилиці).
 aptPkgs = ["ffmpeg", "fontconfig", "fonts-dejavu-core"]
+
+# моделі розпізнавання мови (pipeline/tinyasr.py) — щоб не тягнути їх під час першого відео
+[phases.build]
+cmds = ["python pipeline/tinyasr.py"]

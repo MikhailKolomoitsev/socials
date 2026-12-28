@@ -8,7 +8,7 @@
 Як працює:
   1. GPT читає перші ~35 с транскрипту з таймкодами, обирає 1-2 образні фрази
      й пише для кожної англомовний промпт сцени (_plan_inserts).
-  2. fal.ai FLUX (cover_generator._fal_generate) генерує кадр 9:16 у єдиному
+  2. AI-модель (cover_generator._generate_image) генерує кадр 9:16 у єдиному
      "космічному" стилі (BROLL_STYLE); кадри генеруються паралельно.
   3. ffmpeg робить із кадру короткий кліп: плавне наближення (Ken Burns),
      легке світіння (bloom), віньєтка і пульсація яскравості.
@@ -30,7 +30,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from config import TMP_DIR, OPENAI_API_KEY
-from pipeline.cover_generator import _fal_generate
+from pipeline.cover_generator import _generate_image
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +236,7 @@ def _render_clip(image_path: str, out_path: str) -> None:
 
 
 def _make_one(ins: dict, out_dir: str, index: int) -> dict:
-    img = _fal_generate(ins["prompt"], style_override=BROLL_STYLE)
+    img = _generate_image(ins["prompt"], style_override=BROLL_STYLE)
     image_path = os.path.join(out_dir, f"b{index}.jpg")
     img.save(image_path, "JPEG", quality=93)
     clip_path = os.path.join(out_dir, f"b{index}.mp4")

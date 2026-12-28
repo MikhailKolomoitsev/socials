@@ -1,6 +1,6 @@
 """
 Озвучка з голосового: у тому самому повідомленні автор і пояснює монтаж, і
-начитує текст («...а тепер озвуч оцим: ...»). Whisper дає слова з таймкодами,
+начитує текст («...а тепер озвуч оцим: ...»). розпізнавання дає слова з таймкодами,
 GPT показує, які з них — озвучка, ffmpeg вирізає саме цей шматок.
 """
 
@@ -39,15 +39,9 @@ SPLIT_PROMPT = """\
 
 def transcribe(path: str) -> tuple:
     """Повертає (текст, [{"w","start","end"}])."""
-    from openai import OpenAI
-    with open(path, "rb") as f:
-        r = OpenAI(api_key=OPENAI_API_KEY).audio.transcriptions.create(
-            model="whisper-1", file=f, response_format="verbose_json", timestamp_granularities=["word"])
-    words = []
-    for w in r.words or []:
-        get = w.get if isinstance(w, dict) else lambda k, w=w: getattr(w, k)
-        words.append({"w": get("word"), "start": float(get("start")), "end": float(get("end"))})
-    return (r.text or "").strip(), words
+    from pipeline.transcriber import transcribe_words
+    words, _, text = transcribe_words(path)
+    return text.strip(), [{"w": w, "start": float(a), "end": float(b)} for w, a, b in words]
 
 
 def split(words: list, prior: str = "") -> dict:

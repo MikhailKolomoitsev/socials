@@ -82,8 +82,8 @@ def build_montage(clip_paths: list, instruction: str, out_path: str, prev_plan: 
     ai_jobs = [i for i, s in enumerate(scenes) if s["type"] == "ai"]
     pool = ThreadPoolExecutor(max_workers=2)
     if ai_jobs:
-        from pipeline.cover_generator import _fal_generate
-        ai_images = {i: pool.submit(_fal_generate, scenes[i]["prompt"]) for i in ai_jobs}
+        from pipeline.cover_generator import _generate_image
+        ai_images = {i: pool.submit(_generate_image, scenes[i]["prompt"]) for i in ai_jobs}
 
     segments, transitions, temps = [], [], []
     try:

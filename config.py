@@ -13,7 +13,12 @@ TELEGRAM_ALLOWED_USER_ID = int(os.getenv("TELEGRAM_ALLOWED_USER_ID", "0"))
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 ASSEMBLYAI_API_KEY = os.getenv("ASSEMBLYAI_API_KEY")
 
-# Генерація обкладинок (fal.ai FLUX)
+# Розпізнавання мови на сервері (pipeline/tinyasr.py); 0 — одразу Whisper API
+TINYASR_ENABLED = os.getenv("TINYASR_ENABLED", "1") != "0"
+
+# Генерація картинок: OpenAI (OPENAI_API_KEY), запасний варіант — fal.ai FLUX
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2.5-flare")
+IMAGE_QUALITY = os.getenv("IMAGE_QUALITY", "medium")
 FAL_KEY = os.getenv("FAL_KEY")
 
 # Google Drive інтеграція
@@ -105,7 +110,7 @@ os.makedirs(TMP_DIR, exist_ok=True)
 HOOK_ANIMATION_ENABLED = os.getenv("HOOK_ANIMATION_ENABLED", "1") != "0"
 
 # Анімовані AI-вставки на ключові ідеї в перших секундах (pipeline/broll.py;
-# fal.ai FLUX, ~1-2 картинки на відео). BROLL_ENABLED=0 вимикає без редеплою коду.
+# ~1-2 картинки на відео). BROLL_ENABLED=0 вимикає без редеплою коду.
 BROLL_ENABLED = os.getenv("BROLL_ENABLED", "1") != "0"
 
 # Випадковий мінімальний колорит відео: тепліше/холодніше/без змін

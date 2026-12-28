@@ -1,18 +1,22 @@
 """
 Транскрипція аудіо → .ass субтитри. Одне фінальне відео для всіх платформ.
-Підтримує OpenAI Whisper API та AssemblyAI (вибирається через config).
+Основне — TinyASR на самому сервері (pipeline/tinyasr.py); якщо не вийшло — OpenAI
+Whisper API або AssemblyAI (вибирається через config).
 Мова визначається автоматично.
 """
 
+import logging
 import os
 import uuid
 from functools import lru_cache
 
 from pipeline.caption_style import LEFT, MINT, RIGHT, WHITE, ass_color, mix
 from pipeline.cover_generator import _load_font, _wrap
-from config import TMP_DIR, OPENAI_API_KEY, ASSEMBLYAI_API_KEY
+from pipeline import tinyasr
+from config import TMP_DIR, OPENAI_API_KEY, ASSEMBLYAI_API_KEY, TINYASR_ENABLED
 from pipeline.ffmpeg_processor import extract_audio
 
+logger = logging.getLogger(__name__)
 
 SUBTITLE_STYLES = {
     "tiktok": {"font_name": "Montserrat ExtraBold", "font_size": 98, "margin_v": 510},
@@ -29,6 +33,13 @@ def transcribe_words(video_path: str) -> tuple[list, list, str]:
     segments: сирі сегменти (fallback для build_ass_for_style, якщо
               word_tuples порожній).
     """
+    if TINYASR_ENABLED:
+        try:
+            words, lang = tinyasr.transcribe(video_path)
+            logger.info(f"TinyASR: мова — {lang}, слів — {len(words)}")
+            return words, [], " ".join(w[0] for w in words)
+        except Exception as e:
+            logger.warning(f"TinyASR не впорався ({e}), пробую запасний варіант")
     if OPENAI_API_KEY:
         return _transcribe_whisper_words(video_path)
     elif ASSEMBLYAI_API_KEY:
@@ -56,8 +67,6 @@ def transcribe_to_srt(video_path: str, style_name: str = "tiktok") -> tuple[str,
 # ── OpenAI Whisper ─────────────────────────────────────────────────────────────
 
 def _transcribe_whisper_words(video_path: str) -> tuple[list, list, str]:
-    import logging
-    logger = logging.getLogger(__name__)
     from openai import OpenAI
 
     client = OpenAI(api_key=OPENAI_API_KEY)

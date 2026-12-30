@@ -1,5 +1,5 @@
 """
-Генерація підпису (caption) для Instagram Reels через GPT-4o.
+Генерація підпису (caption) для Instagram Reels через GPT.
 
 Стиль: живий, наче написаний людиною — дотепний, щирий, іноді з природньою
 "людською" помилкою або розмовним скороченням. Хук на першому рядку,
@@ -47,29 +47,13 @@ def generate_caption(transcript: str) -> str:
         return _fallback(transcript)
 
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=OPENAI_API_KEY)
-
-        response = client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {"role": "system", "content": _INSTAGRAM_SYSTEM},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Транскрипція відео (до 1500 символів):\n\n"
-                        f"{transcript[:1500]}"
-                    ),
-                },
-            ],
-            temperature=0.92,   # трохи вище за дефолт — менше шаблонності
-            max_tokens=450,
-        )
-        text = response.choices[0].message.content.strip()
+        from pipeline.llm import ask
+        text = ask("підпис", _INSTAGRAM_SYSTEM,
+                   f"Транскрипція відео (до 1500 символів):\n\n{transcript[:1500]}", as_json=False)
         return limit_hashtags(text)
 
     except Exception as e:
-        logger.warning(f"GPT-4o caption generation failed ({e}), using fallback")
+        logger.warning(f"GPT caption generation failed ({e}), using fallback")
         return _fallback(transcript)
 
 

@@ -5,12 +5,12 @@
   generate_cover_ai(transcript, frame_path)  — "frame" ("подкаст-стиль"):
       кадр із відео (ти в кадрі) + плашка-тег зліва зверху, золотий
       підзаголовок з рискою, великий заголовок (біле + золоте) знизу на
-      темному градієнті. Текст — інформативна зачіпка від GPT-4o
+      темному градієнті. Текст — інформативна зачіпка від GPT
       (pipeline/cover_generator.py:_plan_cover_text, _compose_frame).
       Якщо кадру/ключа немає чи щось падає — спрацьовує старий шлях нижче.
 
   Старий режим "flux" / регенерація за настроєм:
-      1. GPT-4o витягує hook-текст (коротке питання або удар) + опис сцени
+      1. GPT витягує hook-текст (коротке питання або удар) + опис сцени
       2. OpenAI (запасний — fal.ai FLUX) генерує теплий, світлий, шамансько-балійський
          медитативний фон (природа/ритуальні предмети — НЕ темний/похмурий,
          контент сам по собі світлий, обкладинка має притягувати)
@@ -278,7 +278,7 @@ def add_part_label(cover_path: str, part_number: int, total_parts: int) -> str:
 
 def _plan_cover(transcript: str) -> tuple:
     """
-    GPT-4o → {"hook_text": ..., "dalle_prompt": ...}
+    GPT → {"hook_text": ..., "dalle_prompt": ...}
 
     hook_text:   короткий удар — питання або твердження, 3-6 СЛІВ ВЕЛИКИМИ,
                  мовою транскрипції. Не заголовок лекції — а те, що змушує
@@ -288,8 +288,7 @@ def _plan_cover(transcript: str) -> tuple:
     dalle_prompt: англійський опис ОДНОГО теплого, світлого, медитативного
                   об'єкту або сцени (без тексту, без облич). 1-2 речення.
     """
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
+    from pipeline.llm import ask
 
     system = """\
 Ти генеруєш дані для обкладинки TikTok-відео про психологію та гіпнотерапію.
@@ -332,18 +331,9 @@ def _plan_cover(transcript: str) -> tuple:
 теплий образ.
 """
 
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": f"Транскрипція:\n\n{transcript[:1200]}"},
-        ],
-        temperature=0.85,
-        max_tokens=250,
-        response_format={"type": "json_object"},
-    )
+    answer = ask("картинка обкладинки", system, f"Транскрипція:\n\n{transcript[:1200]}")
 
-    data = json.loads(resp.choices[0].message.content)
+    data = json.loads(answer)
     hook   = (data.get("hook_text") or "").strip().upper()
     prompt = (data.get("dalle_prompt") or "abstract glowing silhouette on dark background").strip()
     return hook, prompt
@@ -594,20 +584,10 @@ _PLAN_TEXT_SYSTEM = """\
 
 
 def _plan_cover_text(transcript: str) -> dict:
-    """GPT-4o → {"tag", "kicker", "lines": [...], "accent": [...]} (нормалізоване)."""
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": _PLAN_TEXT_SYSTEM},
-            {"role": "user", "content": f"Транскрипція:\n\n{(transcript or '')[:2500]}"},
-        ],
-        temperature=0.8,
-        max_tokens=300,
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(resp.choices[0].message.content)
+    """GPT → {"tag", "kicker", "lines": [...], "accent": [...]} (нормалізоване)."""
+    from pipeline.llm import ask
+    answer = ask("текст обкладинки", _PLAN_TEXT_SYSTEM, f"Транскрипція:\n\n{(transcript or '')[:2500]}")
+    data = json.loads(answer)
     lines = [str(l).strip().upper().rstrip(".") for l in (data.get("lines") or []) if str(l).strip()][:3]
     if not lines:
         raise ValueError("GPT не повернув заголовок")

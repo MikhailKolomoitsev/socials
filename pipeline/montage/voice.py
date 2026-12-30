@@ -8,7 +8,7 @@ from pipeline import cancel
 import json
 import subprocess
 
-from config import OPENAI_API_KEY
+
 
 SPLIT_PROMPT = """\
 Автор надиктував голосове повідомлення для монтажу відео. Тобі дають слова з
@@ -46,16 +46,10 @@ def transcribe(path: str) -> tuple:
 
 def split(words: list, prior: str = "") -> dict:
     """{"ranges": [(i, j)], "instruction": str, "remove": bool}"""
-    from openai import OpenAI
+    from pipeline.llm import ask
     listing = " ".join(f"[{i}]{w['w']}" for i, w in enumerate(words))
-    resp = OpenAI(api_key=OPENAI_API_KEY).chat.completions.create(
-        model="gpt-4o",
-        messages=[{"role": "system", "content": SPLIT_PROMPT.format(prior=prior or "немає")},
-                  {"role": "user", "content": listing}],
-        temperature=0,
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(resp.choices[0].message.content)
+    answer = ask("озвучка", SPLIT_PROMPT.format(prior=prior or "немає"), listing)
+    data = json.loads(answer)
     ranges = []
     for pair in data.get("voiceover") or []:
         try:

@@ -1,4 +1,4 @@
-"""GPT-4o складає план монтажу: дивиться на кадри кліпів і читає інструкцію."""
+"""GPT складає план монтажу: дивиться на кадри кліпів і читає інструкцію."""
 
 from pipeline import cancel
 import base64
@@ -79,8 +79,7 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: d
     """clips: [{"idx","name","path","info"}]. Повертає нормалізований план."""
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY не задано")
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
+    from pipeline.llm import ask
 
     desc = []
     for c in clips:
@@ -104,13 +103,8 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: d
             content.append({"type": "text", "text": f"Кадр кліпу {c['idx']}:"})
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}", "detail": "low"}})
 
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}],
-        temperature=0.6,
-        response_format={"type": "json_object"},
-    )
-    plan = json.loads(resp.choices[0].message.content)
+    answer = ask("монтаж", SYSTEM, content)
+    plan = json.loads(answer)
     return normalize(plan, clips)
 
 

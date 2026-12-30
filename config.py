@@ -17,6 +17,9 @@ ASSEMBLYAI_API_KEY = os.getenv("ASSEMBLYAI_API_KEY")
 TINYASR_ENABLED = os.getenv("TINYASR_ENABLED", "1") != "0"
 
 # Генерація картинок: OpenAI (OPENAI_API_KEY), запасний варіант — fal.ai FLUX
+# Текстова модель для планів і підписів; TEXT_EFFORT — скільки вона «думає» (low|medium|high)
+TEXT_MODEL = os.getenv("TEXT_MODEL", "gpt-6.2-sol")
+TEXT_EFFORT = os.getenv("TEXT_EFFORT", "low")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2.5-flare")
 IMAGE_QUALITY = os.getenv("IMAGE_QUALITY", "medium")
 FAL_KEY = os.getenv("FAL_KEY")

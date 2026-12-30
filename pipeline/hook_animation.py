@@ -122,19 +122,9 @@ def _plan_hooks(timed_transcript: str, word_tuples=None):
     if not OPENAI_API_KEY:
         return None
 
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": _PLAN_SYSTEM},
-            {"role": "user", "content": f"Транскрипція з таймкодами:\n\n{timed_transcript[:5000]}"},
-        ],
-        temperature=0.4,
-        max_tokens=300,
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(resp.choices[0].message.content)
+    from pipeline.llm import ask
+    answer = ask("хуки", _PLAN_SYSTEM, f"Транскрипція з таймкодами:\n\n{timed_transcript[:5000]}")
+    data = json.loads(answer)
     hooks = []
     for h in (data.get("hooks") or [])[:3]:
         text = str(h.get("text") or "").strip().rstrip(".")

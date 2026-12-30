@@ -2,7 +2,7 @@
 Динамічні ефекти на кадр у "гарячих" моментах відео: punch-in (різке
 наближення), шейк, білий спалах, RGB-глітч, whip-змазування.
 
-GPT-4o читає транскрипт із таймкодами й обирає 3-6 емоційних/ключових фраз та
+GPT читає транскрипт із таймкодами й обирає 3-6 емоційних/ключових фраз та
 тип ефекту для кожної. Ефекти рахуються ОДНИМ ffmpeg-фільтром лише на кадр
 відео (до вставок, хуків і субтитрів — текст лишається нерухомим). Будь-яка
 помилка → None, відео обробляється без ефектів.
@@ -61,18 +61,9 @@ def _timed_text(word_tuples: list) -> str:
 def _plan(word_tuples: list, duration: float, avoid: list) -> list:
     if not OPENAI_API_KEY or not word_tuples:
         return []
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": f"Транскрипція з таймкодами:\n\n{_timed_text(word_tuples)}"},
-        ],
-        temperature=0.7,
-        response_format={"type": "json_object"},
-    )
-    items = json.loads(resp.choices[0].message.content).get("fx", [])
+    from pipeline.llm import ask
+    answer = ask("ефекти", _SYSTEM, f"Транскрипція з таймкодами:\n\n{_timed_text(word_tuples)}")
+    items = json.loads(answer).get("fx", [])
     cand = []
     for it in items:
         typ = str(it.get("type", "")).lower()

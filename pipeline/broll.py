@@ -171,20 +171,11 @@ def _plan_inserts(word_tuples: list, duration: float, max_n: int = None, window_
     if not head:
         return []
 
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    resp = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": _PLAN_SYSTEM},
-            {"role": "user", "content": (f"Потрібно {max_n} вставок, рівномірно по відео.\n\n" if max_n > BROLL_MAX else "")
-                                        + f"Транскрипція з таймкодами:\n\n{head}"},
-        ],
-        temperature=0.7,
-        max_tokens=900,
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(resp.choices[0].message.content)
+    from pipeline.llm import ask
+    answer = ask("вставки", _PLAN_SYSTEM,
+                 (f"Потрібно {max_n} вставок, рівномірно по відео.\n\n" if max_n > BROLL_MAX else "")
+                 + f"Транскрипція з таймкодами:\n\n{head}")
+    data = json.loads(answer)
 
     inserts = []
     for item in data.get("inserts") or []:

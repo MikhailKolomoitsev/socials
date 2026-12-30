@@ -11,6 +11,7 @@ import uuid
 from PIL import Image
 
 from pipeline.caption_style import CAPTION_Y, dim_png
+from pipeline.ffmpeg_processor import audio_stream_index
 from config import TMP_DIR
 from pipeline.montage import art
 
@@ -42,18 +43,19 @@ def _run(cmd: list, what: str) -> None:
 
 
 def probe(path: str) -> dict:
-    """{'duration','width','height','has_audio'} — для кліпів і проміжних файлів."""
+    """{'duration','width','height','has_audio','audio' (номер доріжки)} — для кліпів і проміжних файлів."""
     r = cancel.run(["ffprobe", "-v", "error", "-show_entries",
                         "stream=codec_type,width,height:format=duration", "-of", "json", path],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"ffprobe: {r.stderr.strip()}")
     j = json.loads(r.stdout)
+    audio = audio_stream_index(path)
     v = next((s for s in j["streams"] if s["codec_type"] == "video"), {})
     return {
         "duration": float(j["format"].get("duration") or 0),
         "width": v.get("width", 0), "height": v.get("height", 0),
-        "has_audio": any(s["codec_type"] == "audio" for s in j["streams"]),
+        "has_audio": audio is not None, "audio": audio,
     }
 
 
@@ -140,12 +142,12 @@ def enhance_speech(path: str, subs: bool = True, illustrate: bool = True, zoom: 
                 os.remove(p)
 
 
-def _audio_args(src_idx: int, has_audio: bool, dur: float, keep: bool):
+def _audio_args(src_idx: int, audio, dur: float, keep: bool):
     """Фрагмент фільтра для аудіо сцени або None (якщо звук не потрібен)."""
     if not keep:
         return None
-    if has_audio:
-        return f"[{src_idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur:.2f},asetpts=PTS-STARTPTS[a]"
+    if audio is not None:
+        return f"[{src_idx}:{audio}]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur:.2f},asetpts=PTS-STARTPTS[a]"
     return f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.2f}[a]"
 
 
@@ -175,7 +177,7 @@ def render_clip_scene(scene: dict, clip: dict, keep_audio: bool) -> str:
         parts.append(_plate_chain(last, 1, dur, "pl", scene.get("plate_at", 0.3),
                                   scene.get("plate_len"), scene.get("plate_y")))
         last = "pl"
-    a = _audio_args(0, info["has_audio"], dur, keep_audio)
+    a = _audio_args(0, info["audio"], dur, keep_audio)
     if a:
         parts.append(a)
     cmd += ["-filter_complex", ";".join(parts), "-map", f"[{last}]"]

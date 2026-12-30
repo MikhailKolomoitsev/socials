@@ -36,6 +36,28 @@ def _run(stream):
         raise RuntimeError(f"ffmpeg помилка: {tail or 'немає stderr'}") from e
 
 
+def audio_stream_index(path: str):
+    """
+    Номер першої звукової доріжки, яку ffmpeg уміє декодувати, або None.
+
+    Нові iPhone пишуть дві доріжки: просторове аудіо (APAC, для ffmpeg це
+    "none") і звичайну AAC. Просторова може стояти першою, а ffmpeg сам
+    вибирає саме її й падає з "no decoder found for: none".
+    """
+    r = cancel.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                    "stream=index,codec_name", "-of", "json", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        streams = json.loads(r.stdout).get("streams", [])
+    except json.JSONDecodeError:
+        return None
+    for s in streams:
+        if s.get("codec_name", "unknown") not in ("unknown", "none", "apac"):
+            return s["index"]
+    return None
+
+
 def to_standard_mp4(input_path: str) -> str:
     """
     Конвертує будь-який формат (MOV, HEVC/H.265, змінний FPS тощо) у
@@ -46,8 +68,10 @@ def to_standard_mp4(input_path: str) -> str:
     фінальна якість визначається кроком burn_subtitles (де crf=18).
     """
     output_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_std.mp4")
+    audio = audio_stream_index(input_path)
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
+        "-map", "0:V:0", *(["-map", f"0:{audio}"] if audio is not None else []),
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-pix_fmt", "yuv420p",           # iPhone HDR — 10 біт, його не приймають соцмережі
         "-c:a", "aac", "-b:a", "128k",
@@ -499,20 +523,7 @@ def has_audio_stream(path: str) -> bool:
     а не падали в "⚠️ Невдалі відео" — retry там однаково не допоміг би,
     бо звуку в самому файлі просто немає.
     """
-    result = cancel.run(
-        [
-            "ffprobe", "-v", "error", "-select_streams", "a",
-            "-show_entries", "stream=index", "-of", "json", path,
-        ],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        return False
-    try:
-        streams = json.loads(result.stdout).get("streams", [])
-    except (json.JSONDecodeError, KeyError):
-        return False
-    return len(streams) > 0
+    return audio_stream_index(path) is not None
 
 
 def extract_audio(video_path: str) -> str:

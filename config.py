@@ -77,11 +77,6 @@ YOUTUBE_PUBLISH_INTERVAL_MINUTES = int(os.getenv("YOUTUBE_PUBLISH_INTERVAL_MINUT
 
 # Логіка публікацій
 #
-# TikTok більше НЕ публікується автоматично за розкладом — власник сам тисне
-# кнопку "Відправити в TikTok" на конкретне відео, коли захоче (main.py:
-# handle_publish_tiktok_callback). TIKTOK_DAILY_LIMIT тепер лише ціль для
-# щоденного нагадування ("опубліковано X/N сьогодні"), не жорсткий ліміт.
-TIKTOK_DAILY_LIMIT = int(os.getenv("TIKTOK_DAILY_LIMIT", "3"))
 # TIKTOK_PUBLISH_TIMES тепер використовується лише як список годин-підказок
 # для ручного планування Instagram-каруселі (_build_carousel_schedule_keyboard),
 # не для TikTok.

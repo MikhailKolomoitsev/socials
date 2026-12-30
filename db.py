@@ -349,30 +349,12 @@ def create_video(
         return cur.lastrowid
 
 
-def set_tiktok_caption_draft(video_id: int, caption: str):
-    """Зберігає попередньо згенерований підпис одразу після обробки відео,
-    щоб queue_runner міг його використати без повторної генерації."""
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE videos SET tiktok_caption=? WHERE id=? AND tiktok_caption IS NULL",
-            (caption, video_id),
-        )
-
-
 def set_instagram_caption_draft(video_id: int, caption: str):
     """Окремий підпис для Reels, згенерований одразу після обробки відео."""
     with get_conn() as conn:
         conn.execute(
             "UPDATE videos SET instagram_caption=? WHERE id=? AND instagram_caption IS NULL",
             (caption, video_id),
-        )
-
-
-def set_tiktok_published(video_id: int, tiktok_video_id: str, caption: str):
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE videos SET tiktok_video_id=?, tiktok_published_at=datetime('now'), tiktok_caption=? WHERE id=?",
-            (tiktok_video_id, caption, video_id),
         )
 
 
@@ -678,38 +660,6 @@ def get_pending_queue():
     return [dict(r) for r in rows]
 
 
-def get_unpublished_tiktok_videos(limit: int = 15, offset: int = 0) -> list:
-    """Оброблені відео, ще НЕ відправлені в TikTok (tiktok_video_id IS NULL) —
-    для кнопки "Неопубліковані тіктоки". Відправка повністю ручна (кнопка
-    publish_tt:<id>, main.py:handle_publish_tiktok_callback) — жодного
-    автоматичного розкладу/черги для TikTok більше немає.
-
-    ORDER BY created_at DESC — найновіші (найімовірніше актуальні/потрібні
-    просто зараз) першими, а не найстаріший бэклог з червня-липня, до якого
-    інакше довелось би гортати кілька сторінок пагінації."""
-    with get_conn() as conn:
-        rows = conn.execute("""
-            SELECT * FROM videos
-            WHERE tiktok_video_id IS NULL AND files_deleted_at IS NULL
-            ORDER BY created_at DESC
-            LIMIT ? OFFSET ?
-        """, (limit, offset)).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_sent_tiktok_videos(limit: int = 20, offset: int = 0) -> list:
-    """Відео, вже відправлені в TikTok (tiktok_video_id IS NOT NULL) —
-    для кнопки "Відправлені тіктоки", найновіші першими."""
-    with get_conn() as conn:
-        rows = conn.execute("""
-            SELECT * FROM videos
-            WHERE tiktok_video_id IS NOT NULL
-            ORDER BY tiktok_published_at DESC
-            LIMIT ? OFFSET ?
-        """, (limit, offset)).fetchall()
-    return [dict(r) for r in rows]
-
-
 def get_sent_instagram_videos(limit: int = 20, offset: int = 0) -> list:
     """Відео, вже опубліковані в Instagram Reels (instagram_media_id IS NOT
     NULL) — для кнопки "Опубліковані Reels" з кнопкою "Відправити повторно"
@@ -727,38 +677,12 @@ def get_sent_instagram_videos(limit: int = 20, offset: int = 0) -> list:
 
 
 def get_unpublished_youtube_videos(limit: int = 15, offset: int = 0) -> list:
-    """Відео, ще НЕ опубліковані в YouTube Shorts (youtube_video_id IS NULL),
-    але ВЖЕ відправлені в TikTok (tiktok_video_id IS NOT NULL) — за проханням
-    власника показувати в цьому списку лише те, що вже підтверджено як
-    контент, готовий публікуватись (TikTok-чернетка вже пішла), а не будь-яке
-    щойно оброблене відео. Найчастіше сюди потрапляють відео, оброблені ДО
-    підключення /auth/youtube/login, або ті, де автопублікація впала
-    (main.py:_auto_publish_youtube).
+    """Відео, ще НЕ опубліковані в YouTube Shorts (youtube_video_id IS NULL):
+    автопублікація (main.py:_auto_publish_youtube) впала або відео оброблене
+    до підключення /auth/youtube/login.
 
     ORDER BY created_at DESC — найновіші першими, як і в інших пагінованих
-    списках (get_unpublished_tiktok_videos тощо)."""
-    with get_conn() as conn:
-        rows = conn.execute("""
-            SELECT * FROM videos
-            WHERE youtube_video_id IS NULL
-              AND tiktok_video_id IS NOT NULL
-              AND files_deleted_at IS NULL
-            ORDER BY created_at DESC
-            LIMIT ? OFFSET ?
-        """, (limit, offset)).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_youtube_failed_videos(limit: int = 15, offset: int = 0) -> list:
-    """Усі відео, ще НЕ опубліковані в YouTube Shorts (youtube_video_id IS
-    NULL) — БЕЗ вимоги tiktok_video_id (на відміну від
-    get_unpublished_youtube_videos): автопублікація в YouTube спрацьовує
-    одразу після обробки для КОЖНОГО відео (main.py:_auto_publish_youtube),
-    незалежно від того, чи вже натиснута кнопка "Відправити в TikTok", тому
-    цей список — саме ті випадки, де auto-publish впав (invalid_grant,
-    мережева помилка тощо), для окремого списку "Помилки YouTube".
-
-    ORDER BY created_at DESC — найновіші першими."""
+    списках."""
     with get_conn() as conn:
         rows = conn.execute("""
             SELECT * FROM videos
@@ -894,15 +818,6 @@ def _kyiv_midnight_utc() -> str:
     """Початок сьогоднішнього дня за Києвом, в UTC (як зберігає SQLite)."""
     midnight = datetime.now(ZoneInfo("Europe/Kyiv")).replace(hour=0, minute=0, second=0, microsecond=0)
     return midnight.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def count_tiktoks_today() -> int:
-    with get_conn() as conn:
-        row = conn.execute("""
-            SELECT COUNT(*) as cnt FROM videos
-            WHERE tiktok_published_at >= ?
-        """, (_kyiv_midnight_utc(),)).fetchone()
-    return row["cnt"]
 
 
 def count_reels_today() -> int:

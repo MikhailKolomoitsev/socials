@@ -79,5 +79,5 @@ def sync_with_bucket() -> dict:
         v_keys = [k for k in v_keys if k]
         if v_keys and any(k not in keys for k in v_keys):
             db.mark_files_deleted(v["id"])
-            missing.append({"id": v["id"], "caption": (v.get("tiktok_caption") or "").strip().replace("\n", " ")[:40]})
+            missing.append({"id": v["id"], "caption": (v.get("tiktok_caption") or v.get("instagram_caption") or "").strip().replace("\n", " ")[:40]})
     return {"checked": len(videos), "missing": missing, "kept": len(videos) - len(missing)}

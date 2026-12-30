@@ -2,20 +2,17 @@
 Telegram бот — точка входу.
 
 Постійне меню кнопок (під полем вводу, з'являється після /start), 2 колонки:
-  📋 Неопубліковані тіктоки  /tiktok_pending  — ще НЕ відправлені в TikTok
-  ✅ Відправлені тіктоки     /tiktok_sent     — вже в TikTok, є "відправити повторно"
-  🎬 Неопубліковані Reels    /ig_pending      — TikTok-відео ще не в Instagram
+  🎬 Неопубліковані Reels    /ig_pending      — відео ще не в Instagram
   📸 Опубліковані Reels      /ig_sent         — вже в Instagram, є "відправити повторно"
-  📺 Неопубліковані Shorts   /youtube_pending — вже в TikTok, ще НЕ в YouTube Shorts
-  📺⚠️ Помилки YouTube       /youtube_failed  — будь-яке відео з помилкою автопублікації, є "спробувати ще раз"
+  📺 Неопубліковані Shorts   /youtube_pending — ще НЕ в YouTube Shorts
   📊 Статистика              /stats           — перегляди/лайки/коменти + рекомендації
   ⚠️ Невдалі відео           /failed_videos   — обробка впала, є "спробувати ще раз"
 Кожен список пагінований (кнопка "▶️ Показати ще", якщо є більше).
 
 Команди:
   /start          — привітання, показує меню кнопок
-  /status         — скільки відео опубліковано в TikTok сьогодні (з ліміту TIKTOK_DAILY_LIMIT)
-  /queue          — заплановані Instagram-каруселі (TikTok/Reels — повністю ручні, у черзі їх немає)
+  /status         — скільки Reels опубліковано сьогодні
+  /queue          — заплановані Instagram-каруселі (Reels — повністю ручні, у черзі їх немає)
   /sync_bucket    — звірити черги з бакетом S3, прибрати відео без файлів
   /publish_ig     — те саме, що /ig_pending, але з реальними переглядами TikTok в підписах
   /nocap          — опублікувати карусель без підпису (пропустити крок підпису)
@@ -28,14 +25,9 @@ Telegram бот — точка входу.
 Сценарій відео:
   1. Надсилаєш відео в чат
   2. Бот обробляє: silence removal → субтитри → обкладинка → S3
-  3. Відео НЕ відправляється в TikTok автоматично — повідомлення про
-     готовність містить кнопку "📤 Відправити в TikTok" (те саме доступно
-     пізніше зі списку "📋 Неопубліковані тіктоки"); власник сам вирішує,
-     коли і яке відео відправити. Той самий publish_tt-хендлер повторно
-     використовується і для "🔁 Відправити повторно" з "✅ Відправлені тіктоки"
-  4. Тап кнопки одразу викликає TikTok API (у TikTok-чернетки — публічний
-     автопостинг без App Review неможливий) і надсилає в чат нагадування
-     "опублікуй" з кнопкою для Instagram Reels
+  3. TikTok вимкнено (грудень 2026): ні підписів, ні кнопок; лишились тільки
+     перегляди вже опублікованих TikTok-відео в /stats і /publish_ig
+  4. Повідомлення про готовність містить кнопку "🎞 Відправити у рілс"
   5. Instagram публікується ЛИШЕ вручну — тапом кнопки "Запостити в
      Instagram" (з нагадування, /ig_pending, /publish_ig, /stats або
      повторно з "📸 Опубліковані Reels"), ніколи автоматично
@@ -50,8 +42,8 @@ Telegram бот — точка входу.
      "pull from URL", тільки прямий upload локального файлу). Працює лише
      після /auth/youtube/login; якщо OAuth не пройдено — крок мовчки
      пропускається, решта пайплайну не ламається. Якщо автопублікація все ж
-     не спрацювала (OAuth підключили пізніше, збій мережі) — відео, що вже
-     відправлені в TikTok, лишаються в "📺 Неопубліковані Shorts" з кнопкою
+     не спрацювала (OAuth підключили пізніше, збій мережі) — відео
+     лишається в "📺 Неопубліковані Shorts" з кнопкою
      ручної публікації (довантажує файл з S3, бо локальний вже видалений)
 
 Сценарій сторітейл-каруселі (Instagram):
@@ -91,7 +83,7 @@ from telegram.ext import (
 import db
 from config import (
     TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, TMP_DIR, OPENAI_API_KEY,
-    TIKTOK_PUBLISH_TIMES, TIKTOK_DAILY_LIMIT, INSTAGRAM_PUBLISH_HOUR,
+    TIKTOK_PUBLISH_TIMES, INSTAGRAM_PUBLISH_HOUR,
     YOUTUBE_CLIENT_ID, YOUTUBE_PUBLISH_INTERVAL_MINUTES, CLEANUP_MIN_AGE_DAYS, HOOK_ANIMATION_ENABLED, BROLL_ENABLED, MOTION_FX_ENABLED,
 )
 from pipeline.color_grade import pick_color_grade
@@ -108,7 +100,7 @@ from scheduler.queue_runner import run as queue_runner_run
 from webapp.server import start_in_background as start_webapp
 from publishers.instagram import publish_reel, adapt_caption_for_instagram, get_valid_token_and_user_id, test_connection as ig_test_connection
 from publishers.instagram_dm import list_dm_candidates, run_broadcast
-from publishers.tiktok import list_recent_public_videos as tiktok_list_recent_public_videos, publish_video as tiktok_publish_video
+from publishers.tiktok import list_recent_public_videos as tiktok_list_recent_public_videos
 from publishers.youtube import publish_short as youtube_publish_short
 from pipeline.drive_watcher import list_all_videos, download_file as drive_download, get_file_name as drive_file_name, is_processing, mark_processing, unmark_processing, extract_file_id
 from config import GOOGLE_DRIVE_FOLDER_ID
@@ -145,6 +137,7 @@ async def _status(msg, text: str, **kwargs) -> bool:
 # з міткою кнопки, тому це ловиться MessageHandler(filters.Text([...]))
 # (main(), зареєстрований ПЕРЕД вільним текстовим хендлером каруселі).
 
+# Прибрані з меню, але можуть лишатись на екрані, поки Telegram не отримає нову клавіатуру
 BTN_TIKTOK_PENDING = "📋 Неопубліковані тіктоки"
 BTN_TIKTOK_SENT = "✅ Відправлені тіктоки"
 BTN_IG_PENDING = "🎬 Неопубліковані Reels"
@@ -176,11 +169,9 @@ VIDEO_SPLIT_TARGET_SECONDS = 180  # 3 хв
 def _main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [BTN_TIKTOK_PENDING, BTN_TIKTOK_SENT],
             [BTN_IG_PENDING, BTN_IG_SENT],
-            [BTN_YOUTUBE_PENDING, BTN_YOUTUBE_FAILED],
-            [BTN_STATS, BTN_FAILED],
-            [BTN_MONTAGE],
+            [BTN_YOUTUBE_PENDING, BTN_FAILED],
+            [BTN_STATS, BTN_MONTAGE],
         ],
         resize_keyboard=True,
     )
@@ -275,29 +266,22 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
     await update.message.reply_text(
-        "👋 Привіт! Надішли відео — я його оброблю (паузи, субтитри, обкладинка) "
-        "і одразу дам кнопку «📤 Відправити в TikTok» — тисни, коли сам вирішиш. "
-        "Автоматично в TikTok нічого НЕ йде. Після тапу відео завантажиться "
-        "в TikTok-чернетки, і я надішлю нагадування відкрити застосунок і "
-        "натиснути «Опублікувати» (TikTok просить це зробити вручну — обмеження "
-        "платформи, автопостинг без App Review неможливий) + кнопку, щоб одразу "
-        "закинути це саме відео в Instagram Reels.\n\n"
+        "👋 Привіт! Надішли відео — я його оброблю (паузи, субтитри, обкладинка), "
+        "опублікую в YouTube Shorts і дам кнопку «🎞 Відправити у рілс» — тисни, "
+        "коли сам вирішиш.\n\n"
         "Якщо відео >20MB — надішли посилання:\n"
         "`/process_url https://...`\n\n"
         "Надішли кілька фото одним альбомом — запропоную опублікувати їх як "
         "сторітейл-карусель в Instagram.\n\n"
-        "/status — статус сьогоднішніх публікацій в TikTok\n"
+        "/status — скільки Reels опубліковано сьогодні\n"
         "/queue — заплановані Instagram-каруселі\n"
         "/test\\_ig — безпечна перевірка, чи працює публікація в Instagram (нічого не публікує)\n"
         "/dm\\_blast <текст> — одноразова розсилка в Instagram Direct усім, хто вже писав\n\n"
         f"Кнопки внизу:\n"
-        f"{BTN_TIKTOK_PENDING} — оброблені відео, ще не відправлені в TikTok, з кнопкою на кожне\n"
-        f"{BTN_TIKTOK_SENT} — відео, вже відправлені в TikTok, з темою кожного і кнопкою «Відправити повторно»\n"
-        f"{BTN_IG_PENDING} — TikTok-відео, ще не опубліковані в Instagram, з переходом до відео в чаті\n"
+        f"{BTN_IG_PENDING} — відео, ще не опубліковані в Instagram, з кнопкою публікації\n"
         f"{BTN_IG_SENT} — відео, вже опубліковані в Instagram, з кнопкою «Відправити повторно»\n"
-        f"{BTN_YOUTUBE_PENDING} — відео, вже в TikTok, ще НЕ в YouTube Shorts, з кнопкою публікації\n"
-        f"{BTN_YOUTUBE_FAILED} — усі відео з помилкою автопублікації в YouTube Shorts, з кнопкою «Спробувати ще раз»\n"
-        f"{BTN_STATS} — перегляди/лайки/коменти TikTok і що варто запостити в Instagram\n"
+        f"{BTN_YOUTUBE_PENDING} — відео, яких ще немає в YouTube Shorts, з кнопкою публікації\n"
+        f"{BTN_STATS} — перегляди старих TikTok-відео і що з них варто запостити в Instagram\n"
         f"{BTN_FAILED} — відео, де обробка впала, з кнопкою «Спробувати ще раз»",
         parse_mode="Markdown",
         reply_markup=_main_menu_keyboard(),
@@ -307,15 +291,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
-    count = db.count_tiktoks_today()
-    await update.message.reply_text(
-        f"📊 Сьогодні опубліковано в TikTok: {count}/{TIKTOK_DAILY_LIMIT}"
-    )
+    await update.message.reply_text(f"📊 Сьогодні опубліковано в Instagram Reels: {db.count_reels_today()}")
 
 
 async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    /queue — тепер показує ЛИШЕ заплановані Instagram-каруселі: TikTok і
+    /queue — тепер показує ЛИШЕ заплановані Instagram-каруселі:
     Instagram Reels повністю ручні (кнопки, не publish_queue), тож
     publish_queue у поточній логіці отримує записи виключно з
     platform='instagram_carousel' (enqueue_carousel — єдине місце виклику
@@ -327,8 +308,8 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not items:
         await update.message.reply_text(
             "Запланованих Instagram-каруселей немає.\n\n"
-            "(TikTok і Instagram Reels публікуються кнопками, не за розкладом — "
-            "дивись 📋/✅/🎬/📸 в меню.)"
+            "(Instagram Reels публікуються кнопками, не за розкладом — "
+            "дивись 🎬/📸 в меню.)"
         )
         return
     def kyiv(raw: str) -> str:
@@ -448,14 +429,13 @@ def _format_views(n: int) -> str:
 
 def _build_ig_pending_page(offset: int) -> tuple:
     """Повертає (text, markup) для сторінки "Неопубліковані Reels"
-    (усі оброблені відео з instagram_media_id IS NULL, незалежно від
-    відправки в TikTok). Кнопка на кожне — publish_ig:<id> (handle_publish_ig_callback).
+    (усі оброблені відео з instagram_media_id IS NULL). Кнопка на кожне — publish_ig:<id> (handle_publish_ig_callback).
 
     Раніше /ig_pending надсилало КОЖНЕ відео окремим повідомленням-відповіддю
     на оригінал у чаті (щоб тапнути цитату й перестрибнути до відео) — при
     15 відео це 16 повідомлень підряд, засмічували чат. Тепер — один список
-    кнопок, як і в усіх інших "*_pending" командах (/tiktok_pending,
-    /youtube_pending)."""
+    кнопок, як і в усіх інших "*_pending" командах
+    (/youtube_pending)."""
     videos = db.get_unpublished_instagram_videos(limit=PAGE_SIZE, offset=offset)
     if not videos:
         text = "✅ Усі оброблені відео вже опубліковані в Instagram (або ще жодного немає)." if offset == 0 else "Більше немає."
@@ -463,11 +443,11 @@ def _build_ig_pending_page(offset: int) -> tuple:
 
     buttons = []
     for v in videos:
-        caption_preview = (v.get("tiktok_caption") or "").strip().replace("\n", " ")
+        caption_preview = _video_topic(v)
         raw = (v.get("tiktok_published_at") or v.get("created_at") or "")[:16]
         # "2026-11-25 16:09" → "25.11 16:09" — коротше, щоб лишилось місце під назву
         published = f"{raw[8:10]}.{raw[5:7]} {raw[11:16]}" if len(raw) >= 16 else raw
-        label = f"{published} · {caption_preview or 'без підпису'}"
+        label = f"{published} · {caption_preview}"
         # Кнопка публікації — на весь рядок (повна назва), видалення — окремим рядком
         buttons.append([InlineKeyboardButton(label[:64], callback_data=f"publish_ig:{v['id']}")])
         buttons.append([InlineKeyboardButton("🗑 Прибрати зі списку", callback_data=f"hide_ig:{v['id']}:{offset}")])
@@ -548,53 +528,10 @@ async def handle_ig_pending_page_callback(update: Update, context: ContextTypes.
     await query.edit_message_text(text, reply_markup=markup)
 
 
-def _build_tiktok_pending_page(offset: int) -> tuple:
-    """Повертає (text, markup) для сторінки "Неопубліковані тіктоки"
-    (tiktok_video_id IS NULL), offset=0 — перша сторінка. Кожен рядок —
-    кнопка publish_tt:<id>, тап одразу викликає TikTok API
-    (handle_publish_tiktok_callback). Ніякого автоматичного розкладу немає —
-    власник сам вирішує, коли і яке відео відправити."""
-    videos = db.get_unpublished_tiktok_videos(limit=PAGE_SIZE, offset=offset)
-    if not videos:
-        text = "✅ Усі оброблені відео вже відправлені в TikTok." if offset == 0 else "Більше немає."
-        return text, None
-
-    buttons = []
-    for v in videos:
-        caption_preview = (v.get("tiktok_caption") or "").strip().replace("\n", " ")[:36]
-        created = (v.get("created_at") or "")[:16]
-        label = f"{created} · {caption_preview or 'без підпису'}"
-        buttons.append([InlineKeyboardButton(label[:64], callback_data=f"publish_tt:{v['id']}")])
-    if len(videos) == PAGE_SIZE:
-        buttons.append([InlineKeyboardButton("▶️ Показати ще", callback_data=f"tp_page:{offset + PAGE_SIZE}")])
-
-    count_label = f"(показано з {offset + 1})" if offset else f"{len(videos)}+" if len(videos) == PAGE_SIZE else str(len(videos))
-    return f"📋 Ще не відправлено в TikTok {count_label}.\nОбери яке відправити:", InlineKeyboardMarkup(buttons)
-
-
-async def cmd_tiktok_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_allowed(update):
-        return
-    await _auto_sync_bucket()
-    text, markup = _build_tiktok_pending_page(0)
-    await update.message.reply_text(text, reply_markup=markup)
-
-
-async def handle_tiktok_pending_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not is_allowed(update):
-        return
-    offset = int(query.data.split(":", 1)[1])
-    text, markup = _build_tiktok_pending_page(offset)
-    await query.edit_message_text(text, reply_markup=markup)
-
-
 def _video_topic(video: dict) -> str:
-    """Коротка "тема" відео для списків: підпис TikTok, якщо є, інакше
-    перші символи транскрипції (підпис міг не згенеруватись — див.
-    /tiktok_pending, де багато старих відео позначені "без підпису")."""
-    caption = (video.get("tiktok_caption") or "").strip().replace("\n", " ")
+    """Коротка "тема" відео для списків: підпис (у старих відео — від TikTok),
+    інакше перші символи транскрипції."""
+    caption = (video.get("tiktok_caption") or video.get("instagram_caption") or "").strip().replace("\n", " ")
     if caption:
         return caption
     transcript = (video.get("transcript") or "").strip().replace("\n", " ")
@@ -605,7 +542,7 @@ def _video_topic(video: dict) -> str:
 
 def _cover_regen_keyboard(video_id: int) -> InlineKeyboardMarkup:
     """Кнопки під обкладинкою (де б вона не показувалась — після обробки,
-    або продубльована при публікації в TikTok) — перегенерувати в іншому
+    або продубльована пізніше) — перегенерувати в іншому
     настрої, замінюючи фото ПРЯМО В ТОМУ Ж повідомленні
     (handle_regen_cover_callback, через edit_message_media)."""
     return InlineKeyboardMarkup([[
@@ -615,48 +552,17 @@ def _cover_regen_keyboard(video_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-def _build_tiktok_sent_page(offset: int) -> tuple:
-    """Повертає (text, markup) для сторінки "Відправлені тіктоки"
-    (tiktok_video_id IS NOT NULL), найновіші першими. Кнопка "🔁" на кожне —
-    publish_tt:<id>, той самий handle_publish_tiktok_callback, що й для
-    першої відправки з /tiktok_pending (guard "вже відправлено" там навмисно
-    вимкнено — саме щоб цей resend працював)."""
-    videos = db.get_sent_tiktok_videos(limit=PAGE_SIZE, offset=offset)
-    if not videos:
-        text = "Ще жодного відео не відправлено в TikTok." if offset == 0 else "Більше немає."
-        return text, None
-
-    lines = [f"✅ Відправлено в TikTok (з {offset + 1}):\n" if offset else "✅ Відправлено в TikTok:\n"]
-    buttons = []
-    for i, v in enumerate(videos, start=offset + 1):
-        sent_at = (v.get("tiktok_published_at") or "")[:16]
-        topic = _video_topic(v)[:80]
-        ig_mark = " · 📸 вже в IG" if v.get("instagram_media_id") else ""
-        lines.append(f"{i}. 🎬 {sent_at} — {topic}{ig_mark}")
-        button_label = f"🔁 {i}. {_video_topic(v)[:40]}"
-        buttons.append([InlineKeyboardButton(button_label[:64], callback_data=f"publish_tt:{v['id']}")])
-    if len(videos) == PAGE_SIZE:
-        buttons.append([InlineKeyboardButton("▶️ Показати ще", callback_data=f"ts_page:{offset + PAGE_SIZE}")])
-
-    text = "\n".join(lines) + "\n\n🔁 — відправити те саме відео в TikTok ще раз:"
-    return text, InlineKeyboardMarkup(buttons)
-
-
-async def cmd_tiktok_sent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_tiktok_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Старі TikTok-кнопки меню й команди: кажемо, що вимкнено, й оновлюємо клавіатуру."""
     if not is_allowed(update):
         return
-    text, markup = _build_tiktok_sent_page(0)
-    await update.message.reply_text(text, reply_markup=markup)
+    await update.message.reply_text("TikTok вимкнено: працюємо з Instagram Reels і YouTube.",
+                                    reply_markup=_main_menu_keyboard())
 
 
-async def handle_tiktok_sent_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not is_allowed(update):
-        return
-    offset = int(query.data.split(":", 1)[1])
-    text, markup = _build_tiktok_sent_page(offset)
-    await query.edit_message_text(text, reply_markup=markup)
+async def handle_tiktok_off_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """TikTok-кнопки під старими повідомленнями."""
+    await update.callback_query.answer("TikTok вимкнено: працюємо з Instagram Reels і YouTube.", show_alert=True)
 
 
 def _build_ig_sent_page(offset: int) -> tuple:
@@ -703,13 +609,11 @@ async def handle_ig_sent_page_callback(update: Update, context: ContextTypes.DEF
 
 def _build_youtube_pending_page(offset: int) -> tuple:
     """Повертає (text, markup) для сторінки "Неопубліковані Shorts"
-    (youtube_video_id IS NULL, АЛЕ tiktok_video_id IS NOT NULL — за проханням
-    власника лише те, що вже відправлено в TikTok, не будь-яке щойно
-    оброблене відео). Кнопка на кожне — publish_yt:<id>
+    (youtube_video_id IS NULL: автопублікація не спрацювала). Кнопка на кожне — publish_yt:<id>
     (handle_publish_youtube_callback)."""
     videos = db.get_unpublished_youtube_videos(limit=PAGE_SIZE, offset=offset)
     if not videos:
-        text = "✅ Усі відправлені в TikTok відео вже в YouTube Shorts." if offset == 0 else "Більше немає."
+        text = "✅ Усі відео вже в YouTube Shorts." if offset == 0 else "Більше немає."
         return text, None
 
     buttons = []
@@ -739,47 +643,6 @@ async def handle_youtube_pending_page_callback(update: Update, context: ContextT
         return
     offset = int(query.data.split(":", 1)[1])
     text, markup = _build_youtube_pending_page(offset)
-    await query.edit_message_text(text, reply_markup=markup)
-
-
-def _build_youtube_failed_page(offset: int) -> tuple:
-    """Повертає (text, markup) для сторінки "Помилки YouTube" —
-    youtube_video_id IS NULL, БЕЗ вимоги tiktok_video_id (на відміну від
-    _build_youtube_pending_page): показує всі відео, де автопублікація в
-    YouTube впала (наприклад invalid_grant після відкликаного токена), а не
-    лише ті, що вже відправлені в TikTok. Кнопка на кожне — publish_yt:<id>
-    (той самий handle_publish_youtube_callback)."""
-    videos = db.get_youtube_failed_videos(limit=PAGE_SIZE, offset=offset)
-    if not videos:
-        text = "✅ Немає відео з помилкою публікації в YouTube Shorts." if offset == 0 else "Більше немає."
-        return text, None
-
-    buttons = []
-    for v in videos:
-        created = (v.get("created_at") or "")[:16]
-        label = f"{created} · {_video_topic(v)[:36]}"
-        buttons.append([InlineKeyboardButton(label[:64], callback_data=f"publish_yt:{v['id']}")])
-    if len(videos) == PAGE_SIZE:
-        buttons.append([InlineKeyboardButton("▶️ Показати ще", callback_data=f"yf_page:{offset + PAGE_SIZE}")])
-
-    count_label = f"(з {offset + 1})" if offset else str(len(videos))
-    return f"📺⚠️ Помилки публікації в YouTube {count_label}.\nОбери яке спробувати ще раз:", InlineKeyboardMarkup(buttons)
-
-
-async def cmd_youtube_failed(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_allowed(update):
-        return
-    text, markup = _build_youtube_failed_page(0)
-    await update.message.reply_text(text, reply_markup=markup)
-
-
-async def handle_youtube_failed_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not is_allowed(update):
-        return
-    offset = int(query.data.split(":", 1)[1])
-    text, markup = _build_youtube_failed_page(offset)
     await query.edit_message_text(text, reply_markup=markup)
 
 
@@ -823,7 +686,7 @@ async def handle_publish_youtube_callback(update: Update, context: ContextTypes.
     try:
         local_path = await asyncio.to_thread(_download_direct_url, video["s3_url"])
         part = re.search(r" \(частина \d+/\d+\)$", video.get("original_filename") or "")
-        title = _youtube_title(video.get("tiktok_caption") or video.get("original_filename"), part[0] if part else "")
+        title = _youtube_title(video.get("tiktok_caption") or video.get("instagram_caption") or video.get("original_filename"), part[0] if part else "")
         publish_at = db.reserve_youtube_slot(video_id, YOUTUBE_PUBLISH_INTERVAL_MINUTES)
         yt_video_id = await asyncio.to_thread(
             youtube_publish_short, local_path, title, video.get("transcript") or "",
@@ -1002,7 +865,7 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
     insta_caption = video.get("instagram_caption")
     if not insta_caption:            # відео, оброблене до появи окремого підпису
         if (video.get("transcript") or "").strip():
-            insta_caption = await asyncio.to_thread(generate_caption, video["transcript"], "instagram")
+            insta_caption = await asyncio.to_thread(generate_caption, video["transcript"])
         else:
             insta_caption = adapt_caption_for_instagram(video.get("tiktok_caption"))
     # s3_url_instagram заповнено лише у старих записах
@@ -1037,7 +900,7 @@ async def handle_regen_cover_callback(update: Update, context: ContextTypes.DEFA
     Стара обкладинка на S3 видаляється (інакше сироти накопичувались би
     назавжди — не критично, але немає сенсу платити за зберігання), а
     videos.cover_s3_url оновлюється, щоб подальші публікації/дублювання
-    (напр. TikTok resend) уже брали нову.
+    уже брали нову.
     """
     query = update.callback_query
     await query.answer("Генерую нову обкладинку...")
@@ -1083,95 +946,6 @@ async def handle_regen_cover_callback(update: Update, context: ContextTypes.DEFA
         media=InputMediaPhoto(media=new_cover_url, caption="🖼 Обкладинка"),
         reply_markup=_cover_regen_keyboard(video_id),
     )
-
-
-@cancellable("Відправка в TikTok (TikTok міг уже отримати файл)", restore=lambda d: InlineKeyboardButton("📤 Відправити в TikTok", callback_data=d))
-async def handle_publish_tiktok_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Кнопка "📤 Відправити в TikTok" / "🔁 Відправити повторно"
-    (publish_tt:<video_id>) — ручний тригер, єдиний спосіб потрапити в
-    TikTok тепер (жодного автоматичного розкладу). Той самий хендлер і для
-    першої відправки (з /tiktok_pending), і для повторної (з /tiktok_sent,
-    tiktok_video_id вже заповнений) — навмисно без guard "вже відправлено":
-    повторна відправка це нове завантаження в inbox, TikTok не заперечує
-    проти дублікатів, і set_tiktok_published просто перезапише
-    tiktok_video_id/tiktok_published_at на щойно відправлене.
-
-    Викликає TikTok API напряму (publishers.tiktok.publish_video), що
-    закидає відео у TikTok-inbox (чернетки) — власник однаково має сам
-    відкрити застосунок і тапнути "Опублікувати" (обмеження платформи,
-    Direct Post API без App Review недоступний). asyncio.to_thread — бо
-    publish_video чекає на PUBLISH_COMPLETE до ~6.7 хв (_wait_for_publish),
-    інакше заблокувало б увесь бот на цей час.
-
-    Після успіху ЩОРАЗУ (і перша відправка, і повторна) дублює обкладинку й
-    підпис окремими повідомленнями — щоб не гортати чат до оригінального
-    відео (особливо для старого бэклогу, де воно може бути дуже далеко).
-    """
-    query = update.callback_query
-    await query.answer()
-
-    if not is_allowed(update):
-        return
-
-    video_id = int(query.data.split(":", 1)[1])
-    video = db.get_video_by_id(video_id)
-    if not video:
-        await query.edit_message_text("❌ Відео не знайдено.")
-        return
-    if video.get("files_deleted_at"):
-        await query.edit_message_text(
-            "❌ Відеофайл уже видалено зі сховища після публікації в Reels — "
-            "відправити в TikTok з бота не вийде."
-        )
-        return
-    is_resend = bool(video.get("tiktok_video_id"))
-
-    await query.edit_message_text(
-        "⏳ Відправляю повторно в TikTok (може зайняти кілька хвилин)..."
-        if is_resend else
-        "⏳ Відправляю в TikTok (може зайняти кілька хвилин)..."
-    )
-
-    caption = video.get("tiktok_caption") or ""
-    try:
-        tiktok_video_id = await asyncio.to_thread(
-            tiktok_publish_video,
-            video_url=video["s3_url"],
-            caption=caption,
-            cover_image_url=video.get("cover_s3_url"),
-        )
-    except Exception as e:
-        logger.error(f"Помилка відправки в TikTok: {e}", exc_info=True)
-        await query.edit_message_text(f"❌ Помилка відправки в TikTok: {e}")
-        return
-    db.set_tiktok_published(video_id, tiktok_video_id, caption)
-    intro = "🎬 Відео ПОВТОРНО завантажилось у TikTok-чернетки!" if is_resend else "🎬 Відео завантажилось у TikTok-чернетки!"
-    await _status(
-        query.message,
-        f"{intro}\n\n"
-        "Відкрий TikTok і натисни «Опублікувати».\n\n"
-        "Це відео можна одразу закинути й сюди:",
-        reply_markup=InlineKeyboardMarkup(_publish_buttons(db.get_video_by_id(video_id))),
-    )
-    # Дублюємо обкладинку й підпис для ЦЬОГО відео — окремими
-    # повідомленнями в той самий чат, що й кнопка. cover_s3_url —
-    # публічний URL, Telegram сам підтягує його без завантаження файлу.
-    target_chat_id = video.get("chat_id") or query.message.chat_id
-    if video.get("cover_s3_url"):
-        try:
-            await context.bot.send_photo(
-                chat_id=target_chat_id, photo=video["cover_s3_url"], caption="🖼 Обкладинка",
-                reply_markup=_cover_regen_keyboard(video_id),
-            )
-        except Exception as e:
-            logger.warning(f"Не вдалось надіслати обкладинку: {e}")
-    if caption:
-        await context.bot.send_message(
-            chat_id=target_chat_id,
-            text=f"📋 Підпис для TikTok — натисни щоб скопіювати:\n\n<pre>{html.escape(caption)}</pre>",
-            parse_mode="HTML",
-        )
 
 
 # ── Невдала обробка відео ─────────────────────────────────────────────────────
@@ -1730,8 +1504,6 @@ def _publish_buttons(video: dict) -> list:
     vid, rows = video["id"], []
     if YOUTUBE_CLIENT_ID and not video.get("youtube_video_id"):
         rows.append([InlineKeyboardButton("📺 Опублікувати в YouTube", callback_data=f"publish_yt:{vid}")])
-    if not video.get("tiktok_video_id"):
-        rows.append([InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{vid}")])
     if not video.get("instagram_media_id"):
         rows.append([InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{vid}")])
     return rows
@@ -1780,15 +1552,14 @@ async def handle_montage_publish_callback(update: Update, context: ContextTypes.
             text = transcript or _plan_text(json.loads(sess.get("plan_json") or "{}"))
             frame = await asyncio.to_thread(extract_frame, local, 1.5)
             cover = await asyncio.to_thread(generate_cover, text, frame)
-            captions = await asyncio.to_thread(_make_captions, text) if text else None
+            insta_caption = await asyncio.to_thread(generate_caption, text) if text else None
             cover_url = await asyncio.to_thread(upload_file, cover, "covers")
             video_id = db.create_video(
                 original_filename=f"Монтаж {datetime.now(_KYIV_TZ):%d.%m %H:%M}", s3_url=url, cover_s3_url=cover_url,
                 transcript=transcript, chat_id=chat_id, message_id=q.message.message_id,
             )
-            if captions:
-                db.set_tiktok_caption_draft(video_id, captions[0])
-                db.set_instagram_caption_draft(video_id, captions[1])
+            if insta_caption:
+                db.set_instagram_caption_draft(video_id, insta_caption)
             video = db.get_video_by_id(video_id)
             try:
                 with open(cover, "rb") as img:
@@ -1796,8 +1567,8 @@ async def handle_montage_publish_callback(update: Update, context: ContextTypes.
                                                  reply_markup=_cover_regen_keyboard(video_id))
             except Exception as e:
                 logger.warning(f"Не вдалось надіслати обкладинку: {e}")
-            if captions:
-                await _send_captions(context.bot, chat_id, *captions)
+            if insta_caption:
+                await _send_caption(context.bot, chat_id, insta_caption)
         if video.get("files_deleted_at"):
             await context.bot.send_message(chat_id, "✅ Цей монтаж уже опубліковано в Reels, файл видалено зі сховища.")
             return
@@ -2635,22 +2406,15 @@ async def _drive_poll_job(context: ContextTypes.DEFAULT_TYPE):
             unmark_processing(file_id)
 
 
-def _make_captions(text: str) -> tuple:
-    """Два окремі підписи: (TikTok, Instagram)."""
-    return generate_caption(text, "tiktok"), generate_caption(text, "instagram")
-
-
-async def _send_captions(bot, chat_id: int, tiktok_caption: str, insta_caption: str, label: str = "") -> None:
+async def _send_caption(bot, chat_id: int, insta_caption: str, label: str = "") -> None:
     try:
         await bot.send_message(
             chat_id=chat_id,
-            text=f"📋 Підписи{label} — натисни, щоб скопіювати.\n\n"
-                 f"TikTok:\n<pre>{html.escape(tiktok_caption)}</pre>\n\n"
-                 f"Instagram (піде в Reels сам):\n<pre>{html.escape(insta_caption)}</pre>",
+            text=f"📋 Підпис для Instagram{label} (піде в Reels сам):\n\n<pre>{html.escape(insta_caption)}</pre>",
             parse_mode="HTML",
         )
     except Exception as e:
-        logger.warning(f"Не вдалось надіслати підписи: {e}")
+        logger.warning(f"Не вдалось надіслати підпис: {e}")
 
 
 async def _process_drive_file(
@@ -2670,7 +2434,7 @@ async def _process_drive_file(
     std_path = no_silence_path = vertical_path = None
     ass_path = final_path = None
     frame_path = cover_path = None
-    tiktok_caption = insta_caption = None
+    insta_caption = None
     split_cleanup = []
     hook_overlay = None
     broll = None
@@ -2741,9 +2505,9 @@ async def _process_drive_file(
         else:
             parts = [final_path]
 
-        # Підписи (GPT) — один раз, спільні для всіх частин.
+        # Підпис (GPT) — один раз, спільний для всіх частин.
         if transcript and transcript.strip():
-            tiktok_caption, insta_caption = await asyncio.to_thread(_make_captions, transcript)
+            insta_caption = await asyncio.to_thread(generate_caption, transcript)
 
         for i in range(num_parts):
             part_num = i + 1
@@ -2771,8 +2535,7 @@ async def _process_drive_file(
                 journal_done()       # усе збережено: повтор обробки створив би дублі
 
             # Підпис + обкладинка
-            if tiktok_caption:
-                db.set_tiktok_caption_draft(video_id, tiktok_caption)
+            if insta_caption:
                 db.set_instagram_caption_draft(video_id, insta_caption)
 
                 try:
@@ -2784,20 +2547,18 @@ async def _process_drive_file(
                 except Exception as e:
                     logger.warning(f"Не вдалось надіслати обкладинку: {e}")
 
-                await _send_captions(app.bot, chat_id, tiktok_caption, insta_caption, part_label)
+                await _send_caption(app.bot, chat_id, insta_caption, part_label)
 
             # YouTube Shorts — повністю автоматично, публічно, без кнопки. Див.
             # коментар у _auto_publish_youtube (main.py) вище.
             await _status(msg, f"📺 «{filename}»{part_label} — публікую в YouTube Shorts...")
             youtube_line, youtube_failed = await _auto_publish_youtube(
-                video_id, parts[i], _youtube_title(tiktok_caption or filename, part_label), transcript or "",
+                video_id, parts[i], _youtube_title(insta_caption or filename, part_label), transcript or "",
                 cover_for_part,
             )
 
-            # TikTok НЕ відправляється автоматично — лише кнопкою.
             transcript_line = f"📝 <i>{html.escape(transcript[:100])}...</i>\n\n" if transcript and transcript.strip() else ""
             final_buttons = [
-                [InlineKeyboardButton("📤 Відправити в TikTok", callback_data=f"publish_tt:{video_id}")],
                 [InlineKeyboardButton("🎞 Відправити у рілс", callback_data=f"publish_ig:{video_id}")],
             ]
             if youtube_failed:
@@ -2806,7 +2567,7 @@ async def _process_drive_file(
                 )
             final_text = (
                 f"✅ «{html.escape(filename)}»{part_label} готове!\n\n{transcript_line}{youtube_line}"
-                "Тисни кнопку, коли захочеш відправити в TikTok або в рілс:"
+                "Тисни кнопку, коли захочеш відправити в рілс:"
             )
             # Частина 1 редагує msg; решті потрібні НОВІ повідомлення, інакше кнопки
             # частини 1 зникнуть. Нове шлемо й тоді, коли редагування не вдалось.
@@ -2877,17 +2638,14 @@ async def _post_init(app: Application):
     """
     await app.bot.set_my_commands([
         BotCommand("start", "Довідка — як користуватись ботом"),
-        BotCommand("status", "Скільки опубліковано в TikTok сьогодні"),
+        BotCommand("status", "Скільки Reels опубліковано сьогодні"),
         BotCommand("queue", "Заплановані Instagram-каруселі"),
-        BotCommand("tiktok_pending", "Оброблені відео, ще не відправлені в TikTok"),
-        BotCommand("tiktok_sent", "Відео, вже відправлені в TikTok (є «відправити повторно»)"),
-        BotCommand("ig_pending", "TikTok-відео, ще не опубліковані в Instagram"),
+        BotCommand("ig_pending", "Відео, ще не опубліковані в Instagram"),
         BotCommand("ig_sent", "Відео, вже опубліковані в Instagram (є «відправити повторно»)"),
-        BotCommand("youtube_pending", "Відео в TikTok, ще не опубліковані в YouTube Shorts"),
-        BotCommand("youtube_failed", "Відео з помилкою публікації в YouTube Shorts (є «спробувати ще раз»)"),
+        BotCommand("youtube_pending", "Відео, ще не опубліковані в YouTube Shorts"),
         BotCommand("sync_bucket", "Звірити черги з бакетом S3 і прибрати відео без файлів"),
-        BotCommand("publish_ig", "Те саме, що ig_pending, але з реальними переглядами TikTok в підписах"),
-        BotCommand("stats", "Перегляди/лайки/коменти TikTok + що варто запостити в Instagram"),
+        BotCommand("publish_ig", "Старі TikTok-відео з переглядами, яких ще немає в Instagram"),
+        BotCommand("stats", "Перегляди старих TikTok-відео + що варто запостити в Instagram"),
         BotCommand("failed_videos", "Відео, де обробка впала (є «спробувати ще раз»)"),
         BotCommand("test_ig", "Перевірка підключення до Instagram (нічого не публікує)"),
         BotCommand("scan_drive", "Перевірити нові відео в Google Drive"),
@@ -2950,10 +2708,8 @@ def main():
     app.add_handler(CommandHandler("ig_pending", cmd_ig_pending))
     app.add_handler(CommandHandler("sync_bucket", cmd_sync_bucket))
     app.add_handler(CommandHandler("ig_sent", cmd_ig_sent))
-    app.add_handler(CommandHandler("youtube_pending", cmd_youtube_pending))
-    app.add_handler(CommandHandler("youtube_failed", cmd_youtube_failed))
-    app.add_handler(CommandHandler("tiktok_pending", cmd_tiktok_pending))
-    app.add_handler(CommandHandler("tiktok_sent", cmd_tiktok_sent))
+    app.add_handler(CommandHandler(["youtube_pending", "youtube_failed"], cmd_youtube_pending))
+    app.add_handler(CommandHandler(["tiktok_pending", "tiktok_sent"], cmd_tiktok_off))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("failed_videos", cmd_failed_videos))
     app.add_handler(CommandHandler("test_ig", cmd_test_ig))
@@ -2965,17 +2721,14 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_drive_process_callback, pattern=r"^drive_process:", block=False))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video, block=False))
     app.add_handler(CallbackQueryHandler(handle_publish_ig_callback, pattern=r"^publish_ig:", block=False))
-    app.add_handler(CallbackQueryHandler(handle_publish_tiktok_callback, pattern=r"^publish_tt:", block=False))
+    app.add_handler(CallbackQueryHandler(handle_tiktok_off_callback, pattern=r"^(publish_tt|tp_page|ts_page):"))
     app.add_handler(CallbackQueryHandler(handle_regen_cover_callback, pattern=r"^regen_cover:", block=False))
     app.add_handler(CallbackQueryHandler(handle_publish_youtube_callback, pattern=r"^publish_yt:", block=False))
     app.add_handler(CallbackQueryHandler(handle_retry_failed_callback, pattern=r"^retry_failed:", block=False))
-    app.add_handler(CallbackQueryHandler(handle_tiktok_pending_page_callback, pattern=r"^tp_page:"))
     app.add_handler(CallbackQueryHandler(handle_ig_pending_page_callback, pattern=r"^ip_page:"))
     app.add_handler(CallbackQueryHandler(handle_hide_ig_callback, pattern=r"^hide_ig:"))
-    app.add_handler(CallbackQueryHandler(handle_tiktok_sent_page_callback, pattern=r"^ts_page:"))
     app.add_handler(CallbackQueryHandler(handle_ig_sent_page_callback, pattern=r"^is_page:"))
-    app.add_handler(CallbackQueryHandler(handle_youtube_pending_page_callback, pattern=r"^yp_page:"))
-    app.add_handler(CallbackQueryHandler(handle_youtube_failed_page_callback, pattern=r"^yf_page:"))
+    app.add_handler(CallbackQueryHandler(handle_youtube_pending_page_callback, pattern=r"^(yp|yf)_page:"))
     app.add_handler(CallbackQueryHandler(handle_stats_page_callback, pattern=r"^st_page:"))
     app.add_handler(CallbackQueryHandler(handle_failed_videos_page_callback, pattern=r"^fv_page:"))
     app.add_handler(CallbackQueryHandler(handle_dm_blast_callback, pattern=r"^dm_blast_(confirm|cancel)$", block=False))
@@ -2988,12 +2741,10 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_cancel_carousel_callback, pattern=r"^cancel_carousel:"))
     # Постійне меню кнопок — текстові мітки кнопок ловимо ДО вільного тексту
     # каруселі нижче, інакше натискання кнопки сприймалось би за підпис.
-    app.add_handler(MessageHandler(filters.Text([BTN_TIKTOK_PENDING]), cmd_tiktok_pending))
-    app.add_handler(MessageHandler(filters.Text([BTN_TIKTOK_SENT]), cmd_tiktok_sent))
+    app.add_handler(MessageHandler(filters.Text([BTN_TIKTOK_PENDING, BTN_TIKTOK_SENT]), cmd_tiktok_off))
     app.add_handler(MessageHandler(filters.Text([BTN_IG_PENDING]), cmd_ig_pending))
     app.add_handler(MessageHandler(filters.Text([BTN_IG_SENT]), cmd_ig_sent))
-    app.add_handler(MessageHandler(filters.Text([BTN_YOUTUBE_PENDING]), cmd_youtube_pending))
-    app.add_handler(MessageHandler(filters.Text([BTN_YOUTUBE_FAILED]), cmd_youtube_failed))
+    app.add_handler(MessageHandler(filters.Text([BTN_YOUTUBE_PENDING, BTN_YOUTUBE_FAILED]), cmd_youtube_pending))
     app.add_handler(MessageHandler(filters.Text([BTN_STATS]), cmd_stats))
     app.add_handler(MessageHandler(filters.Text([BTN_FAILED]), cmd_failed_videos))
     app.add_handler(MessageHandler(filters.Text([BTN_MONTAGE]), cmd_montage))

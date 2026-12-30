@@ -48,7 +48,7 @@ ANCHOR_LEAD = 0.3             # плашка з'являється трохи Д
 
 _PLAN_SYSTEM = f"""\
 Ти робиш короткі анімовані "хуки" для вертикального відео (психологія,
-гіпнотерапія, особистісний ріст). Кожен хук — коротка фраза.
+терапія підсвідомості, особистісний ріст). Кожен хук — коротка фраза.
 
 Поверни ТІЛЬКИ валідний JSON (без markdown):
 {{"hooks": [{{"text": "...", "phrase": "..."}}, {{"text": "...", "phrase": "..."}}, {{"text": "...", "phrase": "..."}}]}}
@@ -122,12 +122,12 @@ def _plan_hooks(timed_transcript: str, word_tuples=None):
     if not OPENAI_API_KEY:
         return None
 
-    from pipeline.llm import ask
+    from pipeline.llm import ask, rename_brand
     answer = ask("хуки", _PLAN_SYSTEM, f"Транскрипція з таймкодами:\n\n{timed_transcript[:5000]}")
     data = json.loads(answer)
     hooks = []
     for h in (data.get("hooks") or [])[:3]:
-        text = str(h.get("text") or "").strip().rstrip(".")
+        text = rename_brand(str(h.get("text") or "").strip().rstrip("."))
         if text:
             phrase = str(h.get("phrase") or "").strip()
             anchor = _locate(phrase, word_tuples) if (phrase and word_tuples) else None

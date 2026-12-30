@@ -92,6 +92,7 @@ from pipeline.ffmpeg_processor import to_standard_mp4, remove_silence, normalize
 from pipeline.transcriber import transcribe_words, build_ass_for_style, save_ass
 from pipeline.cover_generator import generate_cover_ai as generate_cover, regenerate_cover_ai, add_part_label
 from pipeline.caption_generator import generate_caption
+from pipeline.llm import rename_brand
 from pipeline.hook_animation import build_hook_overlay, cleanup_hook_overlay
 from pipeline.broll import build_broll, cleanup_broll
 from pipeline.uploader import upload_file, public_url, delete_file as delete_s3_file
@@ -686,7 +687,7 @@ async def handle_publish_youtube_callback(update: Update, context: ContextTypes.
     try:
         local_path = await asyncio.to_thread(_download_direct_url, video["s3_url"])
         part = re.search(r" \(частина \d+/\d+\)$", video.get("original_filename") or "")
-        title = _youtube_title(video.get("tiktok_caption") or video.get("instagram_caption") or video.get("original_filename"), part[0] if part else "")
+        title = _youtube_title(rename_brand(video.get("tiktok_caption") or video.get("instagram_caption") or video.get("original_filename")), part[0] if part else "")
         publish_at = db.reserve_youtube_slot(video_id, YOUTUBE_PUBLISH_INTERVAL_MINUTES)
         yt_video_id = await asyncio.to_thread(
             youtube_publish_short, local_path, title, video.get("transcript") or "",
@@ -868,6 +869,7 @@ async def handle_publish_ig_callback(update: Update, context: ContextTypes.DEFAU
             insta_caption = await asyncio.to_thread(generate_caption, video["transcript"])
         else:
             insta_caption = adapt_caption_for_instagram(video.get("tiktok_caption"))
+    insta_caption = rename_brand(insta_caption)      # підписи, збережені до зміни назви
     # s3_url_instagram заповнено лише у старих записах
     video_url = video.get("s3_url_instagram") or video["s3_url"]
     try:
@@ -1551,7 +1553,7 @@ async def handle_montage_publish_callback(update: Update, context: ContextTypes.
             transcript = (transcript or "").strip()
             text = transcript or _plan_text(json.loads(sess.get("plan_json") or "{}"))
             frame = await asyncio.to_thread(extract_frame, local, 1.5)
-            cover = await asyncio.to_thread(generate_cover, text, frame)
+            cover = await asyncio.to_thread(generate_cover, text, frame, local)
             insta_caption = await asyncio.to_thread(generate_caption, text) if text else None
             cover_url = await asyncio.to_thread(upload_file, cover, "covers")
             video_id = db.create_video(
@@ -2493,7 +2495,7 @@ async def _process_drive_file(
 
         await _status(msg, f"🖼 «{filename}» — генерую обкладинку...")
         frame_path = await asyncio.to_thread(extract_frame, final_path, 1.5)
-        cover_path = await asyncio.to_thread(generate_cover, transcript, frame_path)
+        cover_path = await asyncio.to_thread(generate_cover, transcript, frame_path, vertical_path)
 
         # Якщо фінальне відео задовге — ріжемо на рівні частини.
         duration = await asyncio.to_thread(get_duration, final_path)

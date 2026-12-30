@@ -4,6 +4,7 @@
 """
 
 import logging
+import re
 
 from config import OPENAI_API_KEY, TEXT_EFFORT, TEXT_MODEL
 
@@ -13,6 +14,31 @@ logger = logging.getLogger(__name__)
 FALLBACK_MODEL = "gpt-6-luna"
 # «Роздуми» моделі теж рахуються в ліміт відповіді, тому він із запасом
 MAX_TOKENS = 6000
+
+
+# Правило автора: напрям називається «терапія підсвідомості», а не «гіпнотерапія»
+BRAND_RULE = """
+
+НАЗВА НАПРЯМУ: у всіх текстах, які ти пишеш, практика автора називається
+«терапія підсвідомості» (рос. «терапия подсознания», англ. "subconscious therapy").
+Слова «гіпнотерапія», «гіпнотерапевт» і похідні НЕ вживай, навіть якщо їх каже спікер.
+Виняток: поля, куди треба дослівно скопіювати слова з транскрипції (phrase, instruction)."""
+
+_RENAME = [
+    (r"#(?:гіпнотерап|гипнотерап)\w*", "#терапіяпідсвідомості"),
+    (r"гіпнотерап(і\w+|евт\w*)", r"терап\1 підсвідомості"),
+    (r"гипнотерап(и\w+|евт\w*)", r"терап\1 подсознания"),
+]
+
+
+def rename_brand(text: str) -> str:
+    """Страховка до BRAND_RULE: замінює «гіпнотерапія» в готовому тексті, зберігаючи відмінок і регістр."""
+    def put(m, new):
+        out = m.expand(new)
+        return out.upper() if m[0].isupper() and len(m[0]) > 1 else out[0].upper() + out[1:] if m[0][0].isupper() else out
+    for old, new in _RENAME:
+        text = re.sub(old, lambda m, new=new: put(m, new), text or "", flags=re.IGNORECASE)
+    return text
 
 
 def ask(name: str, system: str, user, as_json: bool = True) -> str:
@@ -25,7 +51,7 @@ def ask(name: str, system: str, user, as_json: bool = True) -> str:
         try:
             resp = client.chat.completions.create(
                 model=model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                messages=[{"role": "system", "content": system + BRAND_RULE}, {"role": "user", "content": user}],
                 # extra_body: встановлена версія SDK ще не знає цих параметрів
                 extra_body={"max_completion_tokens": MAX_TOKENS, "reasoning_effort": TEXT_EFFORT},
                 **kwargs,

@@ -79,7 +79,7 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: d
     """clips: [{"idx","name","path","info"}]. Повертає нормалізований план."""
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY не задано")
-    from pipeline.llm import ask
+    from pipeline.llm import ask, rename_brand
 
     desc = []
     for c in clips:
@@ -104,7 +104,7 @@ def plan_montage(clips: list, instruction: str, prev_plan: dict = None, voice: d
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}", "detail": "low"}})
 
     answer = ask("монтаж", SYSTEM, content)
-    plan = json.loads(answer)
+    plan = json.loads(rename_brand(answer))
     return normalize(plan, clips)
 
 

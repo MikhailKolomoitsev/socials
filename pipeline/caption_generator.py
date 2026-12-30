@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # ── Системні промпти ───────────────────────────────────────────────────────────
 
 _INSTAGRAM_SYSTEM = """\
-Ти — SMM-менеджер Instagram-блогу про гіпнотерапію та ментальне здоров'я.
+Ти — SMM-менеджер Instagram-блогу про терапію підсвідомості та ментальне здоров'я.
 Пишеш підписи живо і щиро, з емпатією, але без пафосу.
 
 СТИЛЬ:
@@ -47,10 +47,10 @@ def generate_caption(transcript: str) -> str:
         return _fallback(transcript)
 
     try:
-        from pipeline.llm import ask
+        from pipeline.llm import ask, rename_brand
         text = ask("підпис", _INSTAGRAM_SYSTEM,
                    f"Транскрипція відео (до 1500 символів):\n\n{transcript[:1500]}", as_json=False)
-        return limit_hashtags(text)
+        return limit_hashtags(rename_brand(text))
 
     except Exception as e:
         logger.warning(f"GPT caption generation failed ({e}), using fallback")
@@ -75,5 +75,5 @@ def _fallback(transcript: str) -> str:
     base = (transcript or "").strip()[:200] or "Новий відео"
     return (
         f"{base}\n\n"
-        "#гіпнотерапія #підсвідомість #психологія #ментальнездоровя #самопізнання"
+        "#терапіяпідсвідомості #підсвідомість #психологія #ментальнездоровя #самопізнання"
     )

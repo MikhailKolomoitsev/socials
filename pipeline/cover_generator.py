@@ -1,7 +1,7 @@
 """
 Генерація обкладинки для TikTok / Instagram Reels.
 
-Режими (COVER_MODE у env: random — за замовчуванням, або frame / photo / flux):
+Режими (COVER_MODE у env: random — за замовчуванням, або ai / photo / frame):
   generate_cover_ai(transcript, frame_path)  — "frame" ("подкаст-стиль"):
       кадр із відео (ти в кадрі) + плашка-тег зліва зверху, золотий
       підзаголовок з рискою, великий заголовок (біле + золоте) знизу на
@@ -9,7 +9,7 @@
       (pipeline/cover_generator.py:_plan_cover_text, _compose_frame).
       Якщо кадру/ключа немає чи щось падає — спрацьовує старий шлях нижче.
 
-  Старий режим "flux" / регенерація за настроєм:
+  "ai" (незвичайна картинка) / регенерація за настроєм:
       1. GPT витягує hook-текст (коротке питання або удар) + опис сцени
       2. OpenAI (запасний — fal.ai FLUX) генерує теплий, світлий, шамансько-балійський
          медитативний фон (природа/ритуальні предмети — НЕ темний/похмурий,
@@ -53,7 +53,7 @@ COVER_HEIGHT = 1920
 # ── Стиль обкладинки ──────────────────────────────────────────────────────────
 # ДО (не робити знову): кожен варіант починався з "ultra dark background
 # (almost black...)" — тобто попри 10 "різних" варіантів усі однаково
-# похмуро-чорно-бірюзові, а контент (психологія/гіпнотерапія) сам по собі
+# похмуро-чорно-бірюзові, а контент (психологія/терапія підсвідомості) сам по собі
 # світлий і заспокійливий — обкладинка відштовхувала замість притягувати.
 # ТЕПЕР: тепла, світла, шамансько-балійська медитативна естетика — природа,
 # сонячне світло, предмети для медитації/ритуалу. Спільна база (бренд-
@@ -163,22 +163,65 @@ def regenerate_cover_ai(transcript: str, mood: str) -> str:
 # ── Публічні функції ──────────────────────────────────────────────────────────
 
 def _pick_source(has_frame: bool) -> str:
-    """Звідки фон обкладинки: "frame" (кадр відео) / "photo" (твоє фото з
-    assets/photos) / "flux" (AI-генерація). COVER_MODE=random (за
-    замовчуванням) обирає навмання; можна примусово frame|photo|flux."""
+    """Звідки фон обкладинки: "ai" (незвичайна AI-картинка, 4 з 10) / "photo" (твоє
+    фото з assets/photos, 3 з 10) / "frame" (кадр відео, 3 з 10). COVER_MODE у env
+    може примусово задати ai|photo|frame."""
     mode = os.getenv("COVER_MODE", "random").lower()
-    if mode in ("frame", "photo", "flux"):
+    mode = "ai" if mode == "flux" else mode          # стара назва
+    if mode in ("frame", "photo", "ai"):
         return mode if (mode != "frame" or has_frame) else "photo"
-    options = [("photo", 35), ("flux", 35)] + ([("frame", 30)] if has_frame else [])
-    return random.choices([o for o, _ in options], weights=[w for _, w in options])[0]
+    weights = {"ai": 40, "photo": 30, "frame": 30} if has_frame else {"ai": 40, "photo": 60}
+    return random.choices(list(weights), weights=weights.values())[0]
 
 
-def generate_cover_ai(transcript: str, frame_path: str) -> str:
+def _best_frame(video_path: str) -> str:
+    """Гарний кадр із відео: модель обирає з 8 кадрів, рівномірно взятих по ролику."""
+    from pipeline.ffmpeg_processor import extract_frame, get_duration
+    from pipeline.llm import ask
+    duration = get_duration(video_path)
+    times = [duration * (0.05 + 0.9 * i / 7) for i in range(8)]
+    frames, best = [], None
+    try:
+        for t in times:
+            frames.append(extract_frame(video_path, t))
+        content = [{"type": "text", "text": "Кадри одного відео:"}]
+        for i, path in enumerate(frames):
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((512, 512))
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=85)
+            content += [{"type": "text", "text": f"Кадр {i}:"},
+                        {"type": "image_url", "image_url": {
+                            "url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(), "detail": "low"}}]
+        n = int(json.loads(ask("кадр обкладинки", _FRAME_SYSTEM, content))["frame"])
+        if not 0 <= n < len(frames):
+            raise ValueError(f"немає кадру {n}")
+        best = frames[n]
+        logger.info(f"Фон обкладинки: кадр {n} ({times[n]:.1f} с)")
+        return best
+    finally:
+        for path in frames:
+            if path != best and os.path.exists(path):
+                os.remove(path)
+
+
+_FRAME_SYSTEM = """\
+Обери найкращий кадр для обкладинки вертикального відео. Людина має виглядати
+гарно й природно: очі відкриті, обличчя різке, жива емоція чи впевнений погляд,
+рот не перекошений посеред слова. Краще світлий кадр без змазування й без напису.
+Поверни ТІЛЬКИ валідний JSON: {"frame": номер}
+"""
+
+
+def generate_cover_ai(transcript: str, frame_path: str, video_path: str = None) -> str:
     """
-    Генерує обкладинку в "езотеричному подкаст-стилі": випадковий фон (кадр із
-    відео / твоє фото / FLUX) + тег, підзаголовок і градієнтний заголовок
-    (_plan_cover_text, _compose_cover). Будь-яка помилка → наступний варіант
-    фону, а зрештою — базова обкладинка з кадру.
+    Генерує обкладинку в "езотеричному подкаст-стилі": випадковий фон (незвичайна
+    AI-картинка / твоє фото / кадр із відео, див. _pick_source) + тег, підзаголовок і
+    градієнтний заголовок (_plan_cover_text, _compose_cover). Будь-яка помилка →
+    наступний варіант фону, а зрештою — базова обкладинка з кадру.
+
+    video_path — відео без субтитрів, щоб обрати з нього гарний кадр; без нього
+    береться frame_path.
     """
     if not OPENAI_API_KEY:
         logger.info("OPENAI_API_KEY не задано — frame fallback для обкладинки")
@@ -186,30 +229,38 @@ def generate_cover_ai(transcript: str, frame_path: str) -> str:
 
     has_frame = bool(frame_path and os.path.exists(frame_path))
     source = _pick_source(has_frame)
-    if _is_sport(transcript) and random.random() < SPORT_PHOTO_CHANCE:
+    if source != "ai" and _is_sport(transcript) and random.random() < SPORT_PHOTO_CHANCE:
         source = "sport"
+    best = None
     try:
         plan = _plan_cover_text(transcript)
         logger.info(f"Cover [{source}]: {plan}")
-        if source == "flux":
+        if source == "ai":
             try:
                 _hook, image_prompt = _plan_cover(transcript)
-                bg = _generate_image(image_prompt)
+                bg = _generate_image(image_prompt, style_override=f"{MOOD_STYLES['unusual']} {_BASE_STYLE}")
+                bg = bg.resize((COVER_WIDTH, COVER_HEIGHT), Image.LANCZOS)
             except Exception as e:
                 logger.warning(f"AI-фон не вдався ({e}), беру фото")
                 source = "photo"
         if source == "frame":
-            bg = _fit_cover(Image.open(frame_path).convert("RGB"), COVER_WIDTH, COVER_HEIGHT)
-        if source == "sport":
+            if video_path:
+                try:
+                    best = _best_frame(video_path)
+                except Exception as e:
+                    logger.warning(f"Не вдалось обрати кадр ({e}), беру звичайний")
+            bg = _fit_cover(Image.open(best or frame_path).convert("RGB"), COVER_WIDTH, COVER_HEIGHT)
+        elif source == "sport":
             bg = _sport_photo_background()
-        if source == "photo":
+        elif source == "photo":
             bg = _random_photo_background()
-        elif source == "flux":
-            bg = bg.resize((COVER_WIDTH, COVER_HEIGHT), Image.LANCZOS)
         return _compose_cover(bg, plan)
     except Exception as e:
         logger.warning(f"AI cover failed ({e}), using frame fallback", exc_info=True)
         return generate_cover(frame_path, subtitle_text=(transcript or "")[:60])
+    finally:
+        if best and os.path.exists(best):
+            os.remove(best)
 
 
 def generate_cover(frame_path: str, title_text: str = "", subtitle_text: str = "") -> str:
@@ -282,7 +333,7 @@ def _plan_cover(transcript: str) -> tuple:
 
     hook_text:   короткий удар — питання або твердження, 3-6 СЛІВ ВЕЛИКИМИ,
                  мовою транскрипції. Не заголовок лекції — а те, що змушує
-                 стопнутись. Приклади: "ЩО ПІСЛЯ ГІПНОТЕРАПІЇ?",
+                 стопнутись. Приклади: "ЩО ПІСЛЯ ТЕРАПІЇ?",
                  "ГЕН ВІЙНИ", "МОЗОК ТЕБЕ ОБМАНЮЄ".
 
     dalle_prompt: англійський опис ОДНОГО теплого, світлого, медитативного
@@ -291,7 +342,7 @@ def _plan_cover(transcript: str) -> tuple:
     from pipeline.llm import ask
 
     system = """\
-Ти генеруєш дані для обкладинки TikTok-відео про психологію та гіпнотерапію.
+Ти генеруєш дані для обкладинки вертикального відео про психологію та терапію підсвідомості.
 
 Поверни ТІЛЬКИ валідний JSON (без markdown, без коментарів):
 {
@@ -307,7 +358,7 @@ def _plan_cover(transcript: str) -> tuple:
   - цифра/факт: "90% ЛЮДЕЙ НЕ ЗНАЮТЬ", "3 СЕКУНДИ ДО ПАНІКИ"
   - пряме звернення/наказ: "ПЕРЕСТАНЬ СЕБЕ ОБМАНЮВАТИ", "НЕ ІГНОРУЙ ЦЕЙ ЗНАК"
   - незавершена думка/обрив: "КОЛИ СТРАХ КЕРУЄ ТОБОЮ...", "ЦЕ НЕ ПРОСТО ЗБІГ"
-  - питання (лише ІНОДІ, не за замовчуванням): "ЩО ПІСЛЯ ГІПНОТЕРАПІЇ?"
+  - питання (лише ІНОДІ, не за замовчуванням): "ЩО ПІСЛЯ ТЕРАПІЇ?"
   Питання — один із п'яти рівноправних варіантів, а не дефолтний формат:
   якщо не маєш підстав для іншого вибору, обирай НЕ питання.
 - Приклади поганих: "РОЗПОВІДАЮ ПРО ГІПНОЗ", "ТЕМА СЬОГОДНІ: СТРАХ".
@@ -558,7 +609,7 @@ def _random_photo_background() -> Image.Image:
 
 
 _PLAN_TEXT_SYSTEM = """\
-Ти робиш ТЕКСТ для обкладинки вертикального відео (психологія, гіпнотерапія,
+Ти робиш ТЕКСТ для обкладинки вертикального відео (психологія, терапія підсвідомості,
 стосунки, особистісний ріст) у стилі сильних подкаст-обкладинок: людина в
 кадрі + плашка-тег + підзаголовок + великий заголовок. Обкладинка має
 ЗМУШУВАТИ відкрити відео: конкретика, інтрига, обіцянка, особиста історія.
@@ -566,7 +617,7 @@ _PLAN_TEXT_SYSTEM = """\
 Поверни ТІЛЬКИ валідний JSON (без markdown):
 {"tag": "...", "kicker": "...", "lines": ["...", "..."], "accent": [1]}
 
-- tag: ОДНЕ слово ВЕЛИКИМИ — рубрика (напр. ПСИХОЛОГІЯ, ГІПНОТЕРАПІЯ,
+- tag: ОДНЕ слово ВЕЛИКИМИ — рубрика (напр. ПСИХОЛОГІЯ, ПІДСВІДОМІСТЬ,
   СТОСУНКИ, РОЗБІР, ІСТОРІЯ, ПОРАДА, ПІДКАСТ). Обери за змістом відео.
 - kicker: 2-4 слова ВЕЛИКИМИ над заголовком — інтрига/контекст/цифра, що
   додає інформації, а не повторює заголовок. Напр. "УСЕ ВСЕРЕДИНІ",
@@ -585,9 +636,10 @@ _PLAN_TEXT_SYSTEM = """\
 
 def _plan_cover_text(transcript: str) -> dict:
     """GPT → {"tag", "kicker", "lines": [...], "accent": [...]} (нормалізоване)."""
-    from pipeline.llm import ask
+    from pipeline.llm import ask, rename_brand
     answer = ask("текст обкладинки", _PLAN_TEXT_SYSTEM, f"Транскрипція:\n\n{(transcript or '')[:2500]}")
-    data = json.loads(answer)
+    data = json.loads(re.sub(r"(?i)(\"tag\"\s*:\s*\")г[іи]пнотерап\w*", r"\1ПІДСВІДОМІСТЬ", answer))
+    data = json.loads(rename_brand(json.dumps(data, ensure_ascii=False)))
     lines = [str(l).strip().upper().rstrip(".") for l in (data.get("lines") or []) if str(l).strip()][:3]
     if not lines:
         raise ValueError("GPT не повернув заголовок")

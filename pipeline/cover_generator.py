@@ -157,21 +157,30 @@ def regenerate_cover_ai(transcript: str, mood: str) -> str:
     logger.info(f"Regen cover ({mood}): {plan} | prompt: {image_prompt[:80]}…")
     style_override = f"{MOOD_STYLES[mood]} {_BASE_STYLE}"
     bg = _generate_image(image_prompt, style_override=style_override)
-    return _compose_cover(bg.resize((COVER_WIDTH, COVER_HEIGHT), Image.LANCZOS), plan)
+    return _compose_cover(bg.resize((COVER_WIDTH, COVER_HEIGHT), Image.LANCZOS), plan,
+                          _palette(db.cover_generation_count()))
 
 
 # ── Публічні функції ──────────────────────────────────────────────────────────
 
-def _pick_source(has_frame: bool) -> str:
-    """Звідки фон обкладинки: "ai" (незвичайна AI-картинка, 4 з 10) / "photo" (твоє
-    фото з assets/photos, 3 з 10) / "frame" (кадр відео, 3 з 10). COVER_MODE у env
-    може примусово задати ai|photo|frame."""
+# Черга фонів: на кожні 10 обкладинок 4 AI, 3 твої фото, 3 кадри з відео; два
+# однакові види ніколи не йдуть поспіль (і на стику десяток теж).
+SOURCE_CYCLE = ("ai", "frame", "ai", "photo", "ai", "photo", "frame", "photo", "ai", "frame")
+
+
+def _pick_source(n: int, has_frame: bool) -> str:
+    """Звідки фон n-ї обкладинки (n з 1): "ai" (незвичайна AI-картинка) / "photo"
+    (твоє фото з assets/photos) / "frame" (кадр відео) — по колу SOURCE_CYCLE.
+    COVER_MODE у env може примусово задати ai|photo|frame."""
     mode = os.getenv("COVER_MODE", "random").lower()
     mode = "ai" if mode == "flux" else mode          # стара назва
-    if mode in ("frame", "photo", "ai"):
-        return mode if (mode != "frame" or has_frame) else "photo"
-    weights = {"ai": 40, "photo": 30, "frame": 30} if has_frame else {"ai": 40, "photo": 60}
-    return random.choices(list(weights), weights=weights.values())[0]
+    source = mode if mode in ("frame", "photo", "ai") else SOURCE_CYCLE[(n - 1) % len(SOURCE_CYCLE)]
+    return "photo" if source == "frame" and not has_frame else source
+
+
+def _palette(n: int) -> dict:
+    """Кольори тексту n-ї обкладинки: одна палітра на 3 поспіль (ряд у сітці профілю)."""
+    return PALETTES[(max(n, 1) - 1) // 3 % len(PALETTES)]
 
 
 def _best_frame(video_path: str) -> str:
@@ -215,7 +224,7 @@ _FRAME_SYSTEM = """\
 
 def generate_cover_ai(transcript: str, frame_path: str, video_path: str = None) -> str:
     """
-    Генерує обкладинку в "езотеричному подкаст-стилі": випадковий фон (незвичайна
+    Генерує обкладинку в "езотеричному подкаст-стилі": фон по черзі (незвичайна
     AI-картинка / твоє фото / кадр із відео, див. _pick_source) + тег, підзаголовок і
     градієнтний заголовок (_plan_cover_text, _compose_cover). Будь-яка помилка →
     наступний варіант фону, а зрештою — базова обкладинка з кадру.
@@ -228,13 +237,14 @@ def generate_cover_ai(transcript: str, frame_path: str, video_path: str = None) 
         return generate_cover(frame_path, subtitle_text=(transcript or "")[:60])
 
     has_frame = bool(frame_path and os.path.exists(frame_path))
-    source = _pick_source(has_frame)
+    n = db.next_cover_generation_count()
+    source = _pick_source(n, has_frame)
     if source != "ai" and _is_sport(transcript) and random.random() < SPORT_PHOTO_CHANCE:
         source = "sport"
     best = None
     try:
         plan = _plan_cover_text(transcript)
-        logger.info(f"Cover [{source}]: {plan}")
+        logger.info(f"Cover №{n} [{source}]: {plan}")
         if source == "ai":
             try:
                 _hook, image_prompt = _plan_cover(transcript)
@@ -253,8 +263,8 @@ def generate_cover_ai(transcript: str, frame_path: str, video_path: str = None) 
         elif source == "sport":
             bg = _sport_photo_background()
         elif source == "photo":
-            bg = _random_photo_background()
-        return _compose_cover(bg, plan)
+            bg = _photo_background(n)
+        return _compose_cover(bg, plan, _palette(n))
     except Exception as e:
         logger.warning(f"AI cover failed ({e}), using frame fallback", exc_info=True)
         return generate_cover(frame_path, subtitle_text=(transcript or "")[:60])
@@ -526,13 +536,13 @@ def _compose(bg_image: Image.Image, hook_text: str) -> str:
 WHITE = (255, 255, 255)
 
 # Езотеричні палітри: (колір підзаголовка/початок градієнта, кінець градієнта,
-# "біле" з відтінком, колір крапки в тегу). Одна випадкова на обкладинку.
+# "біле" з відтінком, колір крапки в тегу). Йдуть по черзі, сусідні схожі (_palette).
 PALETTES = [
     {"name": "amethyst",  "a": (190, 150, 255), "b": (255, 150, 215), "white": (247, 240, 255)},
-    {"name": "aurora",    "a": (120, 240, 215), "b": (150, 175, 255), "white": (238, 255, 252)},
-    {"name": "solar",     "a": (255, 214, 130), "b": (255, 150, 125), "white": (255, 248, 236)},
     {"name": "moonlight", "a": (235, 228, 255), "b": (165, 190, 255), "white": (250, 250, 255)},
+    {"name": "aurora",    "a": (120, 240, 215), "b": (150, 175, 255), "white": (238, 255, 252)},
     {"name": "emerald",   "a": (160, 240, 190), "b": (240, 220, 140), "white": (244, 255, 246)},
+    {"name": "solar",     "a": (255, 214, 130), "b": (255, 150, 125), "white": (255, 248, 236)},
 ]
 INK = (14, 8, 36)          # глибокий індиго замість чистого чорного (градієнти/тіні)
 
@@ -540,19 +550,23 @@ INK = (14, 8, 36)          # глибокий індиго замість чис
 # mode "cover" — кадрування під 9:16 із фокусом (fx, fy) — частки 0..1 точки,
 # яку лишаємо в центрі; mode "fit" — фото ціле (розмиті поля), напр. арт-мандала.
 PHOTOS_DIR = os.path.join(ASSETS_DIR, "photos")
+# zoom > 1 наближає: обличчя має бути вище за заголовок (верхні ~45% кадру).
+# Фото беруться по черзі згори вниз, тому схожі стоять далеко одне від одного.
 PHOTO_META = {
+    "yellow_portrait.jpg": {"mode": "cover", "fx": 0.45, "fy": 0.40},
     "flowers1.jpg":        {"mode": "cover", "fx": 0.38, "fy": 0.40},
-    "flowers2.jpg":        {"mode": "cover", "fx": 0.42, "fy": 0.40},
+    "pool_smile.jpg":      {"mode": "cover", "fx": 0.50, "fy": 0.70, "zoom": 1.45},
+    "piano.jpg":           {"mode": "cover", "fx": 0.45, "fy": 0.40},
     "mandala.jpg":         {"mode": "fit",   "y": 250},
-    "ring.jpg":            {"mode": "cover", "fx": 0.65, "fy": 0.50},
     "gloves_sea.jpg":      {"mode": "cover", "fx": 0.45, "fy": 0.40},
     "yellow_notebook.jpg": {"mode": "cover", "fx": 0.50, "fy": 0.40},
-    "yellow_portrait.jpg": {"mode": "cover", "fx": 0.45, "fy": 0.40},
-    "piano.jpg":           {"mode": "cover", "fx": 0.45, "fy": 0.40},
+    "pool_edge.jpg":       {"mode": "cover", "fx": 0.48, "fy": 0.60, "zoom": 1.25},
+    "ring.jpg":            {"mode": "cover", "fx": 0.65, "fy": 0.50},
+    "flowers2.jpg":        {"mode": "cover", "fx": 0.42, "fy": 0.40},
 }
 
 
-def _crop_to_916(img: Image.Image, fx: float, fy: float) -> Image.Image:
+def _crop_to_916(img: Image.Image, fx: float, fy: float, zoom: float = 1.0) -> Image.Image:
     """Кадрує до 9:16 так, щоб точка фокусу (fx, fy) лишилась якомога ближче до центру."""
     W, H = COVER_WIDTH, COVER_HEIGHT
     ratio = W / H
@@ -560,6 +574,7 @@ def _crop_to_916(img: Image.Image, fx: float, fy: float) -> Image.Image:
         cw, ch = int(img.height * ratio), img.height
     else:                                      # вужче — ріжемо верх/низ
         cw, ch = img.width, int(img.width / ratio)
+    cw, ch = int(cw / zoom), int(ch / zoom)
     x0 = min(max(int(img.width * fx - cw / 2), 0), img.width - cw)
     y0 = min(max(int(img.height * fy - ch / 2), 0), img.height - ch)
     return img.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.LANCZOS)
@@ -595,17 +610,22 @@ def _sport_photo_background() -> Image.Image:
     return _crop_to_916(Image.open(os.path.join(PHOTOS_DIR, name)).convert("RGB"), fx, fy)
 
 
-def _random_photo_background() -> Image.Image:
-    names = [n for n in PHOTO_META if os.path.exists(os.path.join(PHOTOS_DIR, n))]
+def _photo_background(n: int) -> Image.Image:
+    """Наступне фото по колу: жодне не повториться, доки не пройдуть усі."""
+    names = [p for p in PHOTO_META if os.path.exists(os.path.join(PHOTOS_DIR, p))]
     if not names:
         raise RuntimeError("У assets/photos немає фото")
-    name = random.choice(names)
+    full, rest = divmod(n - 1, len(SOURCE_CYCLE))
+    used = full * SOURCE_CYCLE.count("photo") + SOURCE_CYCLE[:rest].count("photo")
+    if SOURCE_CYCLE[rest] != "photo":      # підміна (AI чи кадр не вдались) — не чіпаємо сусідні за чергою
+        used += len(names) // 2
+    name = names[used % len(names)]
     meta = PHOTO_META[name]
     logger.info(f"Фон обкладинки: фото {name}")
     img = Image.open(os.path.join(PHOTOS_DIR, name)).convert("RGB")
     if meta["mode"] == "fit":
         return _fit_with_blur(img, meta.get("y", 250))
-    return _crop_to_916(img, meta["fx"], meta["fy"])
+    return _crop_to_916(img, meta["fx"], meta["fy"], meta.get("zoom", 1.0))
 
 
 _PLAN_TEXT_SYSTEM = """\
@@ -677,16 +697,15 @@ def _draw_gradient_text(layer: Image.Image, xy, text, font, c1, c2):
     layer.paste(grad, (int(xy[0]), int(xy[1])), mask)
 
 
-def _compose_cover(bg_image: Image.Image, plan: dict) -> str:
+def _compose_cover(bg_image: Image.Image, plan: dict, pal: dict) -> str:
     """
     "Езотеричний подкаст-стиль": будь-який фон 1080×1920 (кадр відео / твоє
     фото / FLUX) + глибокий індиго-градієнт знизу, плашка-тег зліва зверху,
     підзаголовок із рискою та великий заголовок (відтінене біле + градієнт
-    палітри). Палітра випадкова (PALETTES). Увесь текст — у "безпечній зоні"
+    палітри). Палітра pal — одна з PALETTES (див. _palette). Увесь текст — у "безпечній зоні"
     (y 240-1680): видно і в сітці профілю (обрізка 3:4), і під інтерфейсом.
     """
     W, H = COVER_WIDTH, COVER_HEIGHT
-    pal = random.choice(PALETTES)
     bg = bg_image.resize((W, H), Image.LANCZOS).convert("RGBA")
 
     grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))

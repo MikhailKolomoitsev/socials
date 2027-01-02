@@ -890,14 +890,19 @@ def resolve_failed_video(failed_id: int):
         conn.execute("UPDATE failed_videos SET resolved=1 WHERE id=?", (failed_id,))
 
 
-# ── Обкладинки: лічильник для детермінованої ротації стилю ──────────────────
+# ── Обкладинки: лічильник черги ─────────────────────────────────────────────
+
+def cover_generation_count() -> int:
+    """Скільки обкладинок уже зроблено (без зміни лічильника)."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT generation_count FROM cover_style_state WHERE id=1").fetchone()
+    return row["generation_count"] if row else 0
+
 
 def next_cover_generation_count() -> int:
-    """Атомарно інкрементує й повертає лічильник згенерованих обкладинок —
-    pipeline/cover_generator.py ділить його на 3, щоб стиль (колір/настрій
-    фону) міняв­ся рівно раз на 3 обкладинки, а не випадково (де той самий
-    стиль міг випасти двічі поспіль). У БД, а не в пам'яті процесу — інакше
-    лічильник скидався б при кожному редеплої на Railway."""
+    """Атомарно інкрементує й повертає номер нової обкладинки — за ним
+    pipeline/cover_generator.py обирає вид фону, фото й палітру по черзі. У БД, а
+    не в пам'яті процесу — інакше черга скидалася б при кожному редеплої."""
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO cover_style_state (id, generation_count) VALUES (1, 1)
